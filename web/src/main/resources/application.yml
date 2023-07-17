@@ -7,6 +7,7 @@ mybatis-plus:
   global-config:
     db-config:
       id-type: auto
+      logic-delete-value:
 system:
   open-proxy: true
   proxyHost: 127.0.0.1
@@ -18,10 +19,15 @@ system:
       Referer: https://www.pixiv.net/
       cookie: REMOVED_BY_FILTER_REPO
     charset-name: utf-8
+    username: REMOVED_BY_FILTER_REPO
+    password: REMOVED_BY_FILTER_REPO
   thread:
     core-size: 8
     max-size: 50
     keep-alive-time: 60
+  selenium:
+    driver-name: webdriver.edge.driver
+    driver-dir: D:\Tools\edgeDriver\msedgedriver.exe
 logging:
   level:
     com.sakanal.web: info
