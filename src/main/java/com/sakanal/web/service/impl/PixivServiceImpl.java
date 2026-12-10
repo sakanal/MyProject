@@ -8,10 +8,8 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sakanal.web.constant.PictureStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
 import com.sakanal.web.dto.PictureResourceDto;
-import com.sakanal.web.entity.FailPicture;
 import com.sakanal.web.entity.Picture;
 import com.sakanal.web.entity.User;
-import com.sakanal.web.service.FailPictureService;
 import com.sakanal.web.service.PictureService;
 import com.sakanal.web.service.PixivService;
 import com.sakanal.web.service.UserService;
@@ -61,8 +59,6 @@ public class PixivServiceImpl implements PixivService {
     private UserService userService;
     @Resource
     private PictureService pictureService;
-    @Resource
-    private FailPictureService failPictureService;
 
     @Resource
     private ThreadPoolExecutor executor;
@@ -193,8 +189,6 @@ public class PixivServiceImpl implements PixivService {
      * 1. 获取状态为默认或失败的图片
      * 2. 重新下载这些图片
      * 3. 更新下载成功的图片状态
-     * 4. 保存或更新失败图片记录
-     * 5. 移除下载成功的失败记录
      * </p>
      */
     @Override
@@ -207,11 +201,6 @@ public class PixivServiceImpl implements PixivService {
         if (pictureList != null && !pictureList.isEmpty()) {
             // 如果存在数据则进行下载
             downloadPicture(pictureList);
-            failPictureService.saveOrUpdateBatch(pictureList);
-            failPictureService.remove(new LambdaQueryWrapper<FailPicture>()
-                    .eq(FailPicture::getType, SourceConstant.PIXIV_SOURCE)
-                    .and(query -> query.eq(FailPicture::getStatus, PictureStatusConstant.SUCCESS_STATUS)
-                            .or().eq(FailPicture::getStatus, PictureStatusConstant.COVER_STATUS)));
         } else {
             log.info("暂无所需重新下载的画作");
         }
@@ -524,32 +513,14 @@ public class PixivServiceImpl implements PixivService {
                 return result;
             }, executor);
 
-            // 更新失败图片信息
-            CompletableFuture<Boolean> failPictureUpdateFuture = CompletableFuture.supplyAsync(() -> {
-                LambdaQueryWrapper<FailPicture> queryWrapper = new LambdaQueryWrapper<FailPicture>()
-                        .eq(FailPicture::getUserId, userId)
-                        .eq(FailPicture::getType, SourceConstant.PIXIV_SOURCE);
-                List<FailPicture> failPictureList = failPictureService.list(queryWrapper);
-                if (failPictureList.isEmpty()) {
-                    log.info("没有需要更新的失败图片信息，用户ID：{}", userId);
-                    return true;
-                }
-
-                failPictureList.forEach(failPicture -> failPicture.setUserName(newUserName));
-                boolean result = failPictureService.updateBatchById(failPictureList);
-                log.info("失败图片信息更新结果：{}，用户ID：{}, 更新数量：{}", result ? "成功" : "失败", userId, failPictureList.size());
-                return result;
-            }, executor);
-
             // 等待所有异步任务完成
-            CompletableFuture.allOf(userUpdateFuture, pictureUpdateFuture, failPictureUpdateFuture).join();
+            CompletableFuture.allOf(userUpdateFuture, pictureUpdateFuture).join();
 
             // 检查所有任务的执行结果
             boolean userUpdateResult = userUpdateFuture.get();
             boolean pictureUpdateResult = pictureUpdateFuture.get();
-            boolean failPictureUpdateResult = failPictureUpdateFuture.get();
 
-            return userUpdateResult && pictureUpdateResult && failPictureUpdateResult;
+            return userUpdateResult && pictureUpdateResult;
 
         } catch (Exception e) {
             log.error("更新用户和相关数据失败，用户ID：{}, 新用户名：{}", userId, newUserName, e);
@@ -707,7 +678,7 @@ public class PixivServiceImpl implements PixivService {
     /**
      * 正式下载图片（带用户模式选项）
      * 使用线程池并发下载图片，会对下载时间进行统计
-     * 更新数据库中的图片下载状态，并将下载失败的图片保存到fail_picture表
+     * 下载结果仅回写 picture.status（0-未完成 1-成功 2-失败），重试由状态驱动
      *
      * @param pictureList 图片列表，包含userId/userName/PictureId/pageCount/type/status
      * @param useUserMode 是否使用用户模式下载
@@ -725,7 +696,6 @@ public class PixivServiceImpl implements PixivService {
         int totalCount = pictureList.size();
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         List<Picture> updatedPictures = Collections.synchronizedList(new ArrayList<>());
-        List<FailPicture> failPictures = Collections.synchronizedList(new ArrayList<>());
 
         for (Picture picture : pictureList) {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
@@ -743,16 +713,13 @@ public class PixivServiceImpl implements PixivService {
                             picture.setStatus(PictureStatusConstant.SUCCESS_STATUS);
                         } else {
                             picture.setStatus(PictureStatusConstant.FAIL_STATUS);
-                            failPictures.add(new FailPicture(picture));
                         }
                     } else {
                         picture.setStatus(PictureStatusConstant.DEFAULT_STATUS);
-                        failPictures.add(new FailPicture(picture));
                     }
                 } catch (IOException e) {
                     log.error("处理图片下载时发生IO异常, pictureId={}, errorMessage={}", picture.getPictureId(), e.getMessage(), e);
                     picture.setStatus(PictureStatusConstant.FAIL_STATUS);
-                    failPictures.add(new FailPicture(picture));
                 } finally {
                     updatedPictures.add(picture);
                 }
@@ -766,9 +733,6 @@ public class PixivServiceImpl implements PixivService {
         // 批量更新数据库，减少数据库操作次数
         if (!updatedPictures.isEmpty()) {
             pictureService.updateBatchById(updatedPictures);
-        }
-        if (!failPictures.isEmpty()) {
-            failPictureService.saveOrUpdateBatch(failPictures);
         }
 
         long endTime = System.currentTimeMillis();

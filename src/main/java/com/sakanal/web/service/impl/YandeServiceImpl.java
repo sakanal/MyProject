@@ -3,10 +3,8 @@ package com.sakanal.web.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.sakanal.web.constant.PictureStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
-import com.sakanal.web.entity.FailPicture;
 import com.sakanal.web.entity.Picture;
 import com.sakanal.web.entity.User;
-import com.sakanal.web.service.FailPictureService;
 import com.sakanal.web.service.PictureService;
 import com.sakanal.web.service.UserService;
 import com.sakanal.web.service.YandeService;
@@ -59,8 +57,6 @@ public class YandeServiceImpl implements YandeService {
     private UserService userService;
     @Resource
     private PictureService pictureService;
-    @Resource
-    private FailPictureService failPictureService;
 
     @Resource
     private ThreadPoolExecutor executor;
@@ -111,17 +107,15 @@ public class YandeServiceImpl implements YandeService {
     private void downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
         List<CompletableFuture<Void>> pageFutures = new ArrayList<>();
         List<Picture> allUpdatedPictures = Collections.synchronizedList(new ArrayList<>());
-        List<FailPicture> allFailPictures = Collections.synchronizedList(new ArrayList<>());
 
         for (int page = 1; page <= pages; page++) {
             CompletableFuture<Void> pageFuture = processSinglePage(
-                    baseUrl, tags, tempDownloadDir, page,
-                    allUpdatedPictures, allFailPictures);
+                    baseUrl, tags, tempDownloadDir, page, allUpdatedPictures);
             pageFutures.add(pageFuture);
         }
 
         CompletableFuture.allOf(pageFutures.toArray(new CompletableFuture[0])).join();
-        updateDatabase(allUpdatedPictures, allFailPictures);
+        updateDatabase(allUpdatedPictures);
     }
 
     /**
@@ -133,12 +127,11 @@ public class YandeServiceImpl implements YandeService {
      * @param tempDownloadDir     临时下载目录路径
      * @param currentPage         当前页码
      * @param allUpdatedPictures  所有更新的图片列表（线程安全）
-     * @param allFailPictures     所有失败的图片列表（线程安全）
      * @return CompletableFuture对象
      */
     private CompletableFuture<Void> processSinglePage(
             String baseUrl, String tags, String tempDownloadDir, int currentPage,
-            List<Picture> allUpdatedPictures, List<FailPicture> allFailPictures) {
+            List<Picture> allUpdatedPictures) {
 
         return CompletableFuture.<List<Picture>>supplyAsync(() -> {
                     String pageUrl = baseUrl + "&page=" + currentPage;
@@ -153,8 +146,7 @@ public class YandeServiceImpl implements YandeService {
                     if (pictures.isEmpty()) {
                         return;
                     }
-                    downloadPicturesForPage(pictures, currentPage,
-                            tempDownloadDir, allUpdatedPictures, allFailPictures);
+                    downloadPicturesForPage(pictures, currentPage, tempDownloadDir, allUpdatedPictures);
                 }, executor);
     }
 
@@ -166,11 +158,10 @@ public class YandeServiceImpl implements YandeService {
      * @param currentPage        当前页码
      * @param tempDownloadDir    临时下载目录路径
      * @param allUpdatedPictures 所有更新的图片列表（线程安全）
-     * @param allFailPictures    所有失败的图片列表（线程安全）
      */
     private void downloadPicturesForPage(
             List<Picture> pictures, int currentPage, String tempDownloadDir,
-            List<Picture> allUpdatedPictures, List<FailPicture> allFailPictures) {
+            List<Picture> allUpdatedPictures) {
 
         List<CompletableFuture<Void>> pictureFutures = new ArrayList<>();
         List<Picture> picturesToUpdate = Collections.synchronizedList(new ArrayList<>());
@@ -191,7 +182,6 @@ public class YandeServiceImpl implements YandeService {
                 } else {
                     log.info("存入失败队列，等待后续下载");
                     picture.setStatus(PictureStatusConstant.FAIL_STATUS);
-                    allFailPictures.add(new FailPicture(picture));
                 }
 
                 if (needUpdateUrl) {
@@ -211,18 +201,13 @@ public class YandeServiceImpl implements YandeService {
 
     /**
      * 批量更新数据库
-     * 更新所有下载完成的图片状态，并保存失败的图片记录
+     * 更新所有下载完成的图片状态
      *
      * @param allUpdatedPictures 所有更新的图片列表
-     * @param allFailPictures    所有失败的图片列表
      */
-    private void updateDatabase(List<Picture> allUpdatedPictures, List<FailPicture> allFailPictures) {
+    private void updateDatabase(List<Picture> allUpdatedPictures) {
         if (!allUpdatedPictures.isEmpty()) {
             pictureService.updateBatchById(allUpdatedPictures);
-        }
-        if (!allFailPictures.isEmpty()) {
-            boolean saveBatch = failPictureService.saveOrUpdateBatch(allFailPictures);
-            log.info("失败队列保存{}", saveBatch ? "成功" : "失败");
         }
     }
 
@@ -237,7 +222,6 @@ public class YandeServiceImpl implements YandeService {
             if (!initSsl()) {
                 return;
             }
-            Set<Long> failPictureIdSet = new HashSet<>();
             log.info("当前有{}图片需要进行补充下载", pictureList.size());
             AtomicInteger count = new AtomicInteger(1);
             List<CompletableFuture<Void>> futures = new ArrayList<>();
@@ -250,7 +234,6 @@ public class YandeServiceImpl implements YandeService {
                     if (download(picture, tempDownloadDir)) {
                         log.info("第{}张图片完成下载", count.getAndIncrement());
                         picture.setStatus(PictureStatusConstant.SUCCESS_STATUS);
-                        failPictureIdSet.add(picture.getId());
                     } else {
                         log.error("第{}张图片下载失败", count.getAndIncrement());
                     }
@@ -265,7 +248,6 @@ public class YandeServiceImpl implements YandeService {
             if (!updatedPictures.isEmpty()) {
                 pictureService.updateBatchById(updatedPictures);
             }
-            failPictureService.removeBatchByIds(failPictureIdSet);
         } else {
             log.info("暂无图片需要补充下载");
         }
@@ -318,7 +300,6 @@ public class YandeServiceImpl implements YandeService {
             if (!pictureList.isEmpty()) {
                 log.info("重新下载失败的图片");
                 List<CompletableFuture<Void>> futures = new ArrayList<>();
-                List<FailPicture> failPictures = Collections.synchronizedList(new ArrayList<>());
                 List<Picture> updatedPictures = Collections.synchronizedList(new ArrayList<>());
 
                 for (Picture picture : pictureList) {
@@ -330,7 +311,6 @@ public class YandeServiceImpl implements YandeService {
                             updatedPictures.add(picture);
                         } else {
                             log.info("补充下载：{}下载失败，等待后续下载", picture.getPictureId());
-                            failPictures.add(new FailPicture(picture));
                         }
                     }, executor);
                     futures.add(future);
@@ -340,9 +320,6 @@ public class YandeServiceImpl implements YandeService {
 
                 if (!updatedPictures.isEmpty()) {
                     pictureService.updateBatchById(updatedPictures);
-                }
-                if (!failPictures.isEmpty()) {
-                    failPictureService.saveOrUpdateBatch(failPictures);
                 }
             }
         }
