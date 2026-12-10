@@ -33,10 +33,12 @@ system:
     gif-quality: 5
   thread:
     # 下载与详情抓取的并发上限，控制在 3~5 避免触发 pixiv 限流
-    # 任务队列接近无界，实际并发以核心线程数为准
+    # 只有队列满时才会启用到 max-size，这里与 core-size 保持一致，确保并发上限不会被突破
     core-size: 4
-    max-size: 50
+    max-size: 4
     keep-alive-time: 60
+    # 排队任务上限：队列满后由提交线程自己执行（背压），避免数万张待下载任务全量驻留内存
+    queue-capacity: 512
   selenium:
     driver-name: webdriver.edge.driver
     driver-dir: D:\Tools\edgeDriver\msedgedriver.exe

@@ -1,6 +1,7 @@
 package com.sakanal.web.service.impl;
 
 import cn.hutool.core.date.LocalDateTimeUtil;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.sakanal.web.entity.Lock;
 import com.sakanal.web.mapper.LockMapper;
@@ -40,7 +41,11 @@ public class LockServiceImpl extends ServiceImpl<LockMapper, Lock> implements Lo
         LocalDateTime availableTime = LocalDateTimeUtil.of(lock.getAvailableTime());
         boolean after = LocalDateTimeUtil.now().isAfter(availableTime);
         if (after){
-            unsetLock(lockName);
+            // 条件删除：只清理仍然是这一条过期记录的锁
+            // 期间其他调用方可能已抢到锁并写入了新的过期时间，无条件删除会误删对方新建的锁
+            this.remove(new LambdaQueryWrapper<Lock>()
+                    .eq(Lock::getLockName, lockName)
+                    .eq(Lock::getAvailableTime, lock.getAvailableTime()));
             return false;
         }else {
             return true;

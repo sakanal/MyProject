@@ -20,12 +20,14 @@ public class MyThreadConfig {
 
     @Bean
     public ThreadPoolExecutor threadPoolExecutor(ThreadPoolConfigProperties poolConfigProperties){
+        // 有界队列 + CallerRunsPolicy：队列满时由提交线程自己执行任务，形成背压
+        // 既不会像无界队列那样让 maxSize 永久失效，也不会像 AbortPolicy 那样直接丢弃任务
         return new ThreadPoolExecutor(poolConfigProperties.getCoreSize(),
                 poolConfigProperties.getMaxSize(),
                 poolConfigProperties.getKeepAliveTime(),
                 TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(100000),
+                new LinkedBlockingQueue<>(poolConfigProperties.getQueueCapacity()),
                 Executors.defaultThreadFactory(),
-                new ThreadPoolExecutor.AbortPolicy());
+                new ThreadPoolExecutor.CallerRunsPolicy());
     }
 }

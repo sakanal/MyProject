@@ -13,7 +13,6 @@ import javax.annotation.Resource;
  * 分布式锁切面类
  * 通过AOP实现方法级别的分布式锁控制
  * 使用@TakeLock注解标记需要加锁的方法
- * 
  * 工作流程：
  * 1. 检查锁是否已被占用
  * 2. 如果未占用，尝试获取锁
@@ -40,29 +39,43 @@ public class TakeLockAspect {
      */
     @Around("@annotation(takeLock)")
     public Object around(ProceedingJoinPoint joinPoint, TakeLock takeLock) throws Throwable {
-        //判断是否可以上锁
-        if (!lockService.checkLock(takeLock.lockName())) {
-            try {
-                if (lockService.setLock(takeLock.lockName())) {
-                    log.info("{}上锁成功", takeLock.lockName());
-                    long start = System.currentTimeMillis();
-                    Object proceed = joinPoint.proceed();
-                    long end = System.currentTimeMillis();
-                    log.info("耗时{}秒", (end - start) / 1000);
-                    return proceed;
-                } else {
-                    log.info("{}上锁失败", takeLock.lockName());
-                }
-            } finally {
-                if (lockService.unsetLock(takeLock.lockName())) {
-                    log.info("{}解锁成功", takeLock.lockName());
-                } else {
-                    log.info("{}解锁失败", takeLock.lockName());
-                }
-            }
-        } else {
+        String lockName = takeLock.lockName();
+
+        // 已存在有效锁，说明其他调用方正在执行，直接跳过；此处不能解锁，否则会释放别人的锁
+        if (lockService.checkLock(lockName)) {
             log.info("正在进行数据更新，请稍后再试");
+            return null;
         }
-        return null;
+
+        // 主键冲突等异常表示锁已被其他调用方抢先持有，按上锁失败处理，同样不能解锁
+        boolean locked;
+        try {
+            locked = lockService.setLock(lockName);
+        } catch (Exception e) {
+            log.info("{}上锁异常，视为上锁失败：{}", lockName, e.getMessage());
+            return null;
+        }
+        if (!locked) {
+            log.info("{}上锁失败", lockName);
+            return null;
+        }
+
+        log.info("{}上锁成功", lockName);
+        long start = System.currentTimeMillis();
+        try {
+            return joinPoint.proceed();
+        } finally {
+            log.info("{}执行耗时{}秒", lockName, (System.currentTimeMillis() - start) / 1000);
+            // 只释放本次调用成功获取的锁，且解锁异常不能覆盖业务异常
+            try {
+                if (lockService.unsetLock(lockName)) {
+                    log.info("{}解锁成功", lockName);
+                } else {
+                    log.info("{}解锁失败", lockName);
+                }
+            } catch (Exception e) {
+                log.error("{}解锁异常，请手动检查锁表：{}", lockName, e.getMessage(), e);
+            }
+        }
     }
 }

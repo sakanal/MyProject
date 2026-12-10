@@ -84,13 +84,19 @@ public class PictureUtils {
     }
 
     private static boolean yande(String downloadDir, Picture picture) {
+        if (picture == null || !StringUtils.hasText(picture.getSrc())) {
+            log.error("图片信息或图片URL为空，无法下载");
+            return false;
+        }
+        // 补充下载等场景不会预先走 getPages 建目录，这里必须兜底创建
+        if (createDir(downloadDir) == null) {
+            return false;
+        }
         String suffix = getSuffix(picture.getSrc());
-        String fileName = picture.getPictureId() + "." + suffix;
-
-        // 再获取总页数的时候就会创建文件夹
+        String fileName = downloadDir + picture.getPictureId() + "." + suffix;
 
         try (InputStream inputStream = new URL(picture.getSrc()).openConnection().getInputStream();
-             FileOutputStream outputStream = new FileOutputStream(downloadDir + fileName)) {
+             FileOutputStream outputStream = new FileOutputStream(fileName)) {
             return download(inputStream, outputStream);
         } catch (IOException e) {
             log.error("获取图片网络地址数据失败，请检查网络情况,errorMessage=[{}]", e.getMessage(), e);
@@ -105,11 +111,13 @@ public class PictureUtils {
             return null;
         }
         File file = new File(downloadDir);
-        if (!file.exists()) {
-            if (!file.mkdirs()) {
-                log.error("创建文件夹失败，请检查路径是否正确：{}", downloadDir);
-                return null;
-            }
+        if (file.isDirectory()) {
+            return file;
+        }
+        // 并发下载时目录可能已被其他线程建好，mkdirs 会返回 false，必须复查后再判定失败
+        if (!file.mkdirs() && !file.isDirectory()) {
+            log.error("创建文件夹失败，请检查路径是否正确：{}", downloadDir);
+            return null;
         }
         return file;
     }

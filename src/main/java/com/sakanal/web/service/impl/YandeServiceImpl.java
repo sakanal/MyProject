@@ -38,7 +38,6 @@ import static com.sakanal.web.constant.SourceConstant.YANDE_URL;
 /**
  * Yande服务实现类
  * 负责处理Yande.re网站的图片下载业务
- * 
  * 主要功能包括：
  * 1. 根据标签（tags）搜索并下载图片
  * 2. 批量更新已关注标签的图片
@@ -142,24 +141,27 @@ public class YandeServiceImpl implements YandeService {
                     List<Picture> pictures = initPictureList(document, tags);
                     return pictures != null ? pictures : Collections.emptyList();
                 }, executor)
-                .thenAcceptAsync(pictures -> {
+                // 必须用 thenCompose 把下载阶段串成异步链，不能在池内 join 等待池内任务，否则线程池会被自己饿死
+                .thenComposeAsync(pictures -> {
                     if (pictures.isEmpty()) {
-                        return;
+                        return CompletableFuture.completedFuture(null);
                     }
-                    downloadPicturesForPage(pictures, currentPage, tempDownloadDir, allUpdatedPictures);
+                    return downloadPicturesForPage(pictures, currentPage, tempDownloadDir, allUpdatedPictures);
                 }, executor);
     }
 
     /**
      * 下载单个页面内的所有图片
      * 使用线程池并发下载该页面的所有图片
+     * 返回未完成的Future，由调用方组合等待，禁止在本方法内部阻塞等待
      *
      * @param pictures           图片列表
      * @param currentPage        当前页码
      * @param tempDownloadDir    临时下载目录路径
      * @param allUpdatedPictures 所有更新的图片列表（线程安全）
+     * @return 该页全部图片下载完成（含批量落库）的Future
      */
-    private void downloadPicturesForPage(
+    private CompletableFuture<Void> downloadPicturesForPage(
             List<Picture> pictures, int currentPage, String tempDownloadDir,
             List<Picture> allUpdatedPictures) {
 
@@ -192,11 +194,12 @@ public class YandeServiceImpl implements YandeService {
             pictureFutures.add(pictureFuture);
         }
 
-        CompletableFuture.allOf(pictureFutures.toArray(new CompletableFuture[0])).join();
-
-        if (!picturesToUpdate.isEmpty()) {
-            pictureService.updateBatchById(picturesToUpdate);
-        }
+        return CompletableFuture.allOf(pictureFutures.toArray(new CompletableFuture[0]))
+                .thenRun(() -> {
+                    if (!picturesToUpdate.isEmpty()) {
+                        pictureService.updateBatchById(picturesToUpdate);
+                    }
+                });
     }
 
     /**
@@ -430,7 +433,7 @@ public class YandeServiceImpl implements YandeService {
      * 从图片详细页面中获取图片的网络地址
      * 优先获取PNG格式的图片，如果没有则获取高分辨率版本（highres）
      *
-     * @param picture 图片数据，src需要为图片页面URL，例如：https://yande.re//post/show/1026154
+     * @param picture 图片数据，src需要为图片页面URL，例如：<a href="https://yande.re//post/show/1026154"/>
      * @return 是否成功获取到图片地址
      */
     private boolean getPictureInfo(Picture picture) {
