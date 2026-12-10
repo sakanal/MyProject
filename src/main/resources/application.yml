@@ -1,8 +1,12 @@
 spring:
+  # 本地凭据统一放在 application-local.yml（不纳入版本库），由 local profile 加载
+  profiles:
+    active: local
   datasource:
     url: jdbc:mysql://localhost:3306/myproject
     username: root
-    password: REMOVED_BY_FILTER_REPO
+    # 密码只从环境变量 DB_PASSWORD 或 application-local.yml 读取，不再写明文
+    password: ${DB_PASSWORD}
 mybatis-plus:
   global-config:
     db-config:
@@ -17,12 +21,16 @@ system:
     request-header:
       User-Agent: Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.11 (KHTML, like Gecko) Chrome/23.0.1271.64 Safari/537.11
       Referer: https://www.pixiv.net/
-      cookie: REMOVED_BY_FILTER_REPO
+      # 登录态 cookie 等同于账号凭据，只保留在 application-local.yml
+      cookie: ${PIXIV_COOKIE}
     charset-name: utf-8
-    username: REMOVED_BY_FILTER_REPO
-    password: REMOVED_BY_FILTER_REPO
+    # 账号与密码成对使用，一并只保留在 application-local.yml
+    username: ${PIXIV_USERNAME}
+    password: ${PIXIV_PASSWORD}
   thread:
-    core-size: 8
+    # 下载与详情抓取的并发上限，控制在 3~5 避免触发 pixiv 限流
+    # 任务队列接近无界，实际并发以核心线程数为准
+    core-size: 4
     max-size: 50
     keep-alive-time: 60
   selenium:
