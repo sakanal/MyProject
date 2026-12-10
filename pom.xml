@@ -63,6 +63,13 @@
             <version>5.8.40</version>
         </dependency>
 
+        <!-- 动图 zip 转 gif 的编码器，与 pixiv-toolkit 的 gif.js 同源实现 -->
+        <dependency>
+            <groupId>com.madgag</groupId>
+            <artifactId>animated-gif-lib</artifactId>
+            <version>1.4</version>
+        </dependency>
+
 
         <dependency>
             <groupId>org.seleniumhq.selenium</groupId>

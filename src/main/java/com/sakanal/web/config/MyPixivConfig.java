@@ -1,10 +1,12 @@
 package com.sakanal.web.config;
 
+import com.sakanal.web.util.UgoiraGifConverter;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
+import javax.annotation.PostConstruct;
 import java.util.Map;
 
 /**
@@ -40,5 +42,22 @@ public class MyPixivConfig {
      * Pixiv登录密码（预留，当前未使用）
      */
     private String password;
+
+    /**
+     * 动图转 gif 时调色板的采样精度
+     * 数值越小颜色越准、编码越慢，有效区间 1~30，默认 5
+     */
+    private Integer gifQuality = 5;
+
+    /**
+     * 把配置中的 gif 采样精度写入转换工具
+     * UgoiraGifConverter 是静态工具类无法注入，启动时写入一次，后续读取静态字段
+     */
+    @PostConstruct
+    public void initGifQuality() {
+        if (gifQuality != null) {
+            UgoiraGifConverter.setColorQuality(gifQuality);
+        }
+    }
 
 }

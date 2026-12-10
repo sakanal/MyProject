@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sakanal.web.constant.PictureStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
+import com.sakanal.web.dto.PictureResourceDto;
 import com.sakanal.web.entity.FailPicture;
 import com.sakanal.web.entity.Picture;
 import com.sakanal.web.entity.User;
@@ -376,8 +377,13 @@ public class PixivServiceImpl implements PixivService {
      * @return 包含详细信息的作品列表
      */
     private List<Picture> getDetailedPictureInfo(List<Picture> pictureList) {
-        return pictureList.parallelStream()
-                .map(picture -> pixivUtils.getPictureInfo(picture.getPictureId()))
+        // 用受控线程池并发取详情，避免 parallelStream 占用 commonPool 后与下载任务互相挤占
+        List<CompletableFuture<Picture>> detailFutureList = pictureList.stream()
+                .map(picture -> CompletableFuture.supplyAsync(() -> pixivUtils.getPictureInfo(picture.getPictureId()), executor))
+                .collect(Collectors.toList());
+
+        return detailFutureList.stream()
+                .map(CompletableFuture::join)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toList());
     }
@@ -413,13 +419,11 @@ public class PixivServiceImpl implements PixivService {
     private List<Picture> processPictureGroups(List<Picture> pictureList) {
         List<Picture> finalPictureList = new ArrayList<>();
         for (Picture picture : pictureList) {
-            if (picture.getPageCount() == 1) {
+            if (picture.getPageCount() == null || picture.getPageCount() <= 1) {
                 finalPictureList.add(picture);
             } else {
-                for (int i = 0; i < picture.getPageCount(); i++) {
-                    Picture resultPicture = pixivUtils.getResultPicture(i, picture);
-                    finalPictureList.add(resultPicture);
-                }
+                // 图片组按每页真实地址展开，避免页码替换失效时重复下载同一张图
+                finalPictureList.addAll(pixivUtils.buildPagePictures(picture));
             }
         }
         return finalPictureList;
@@ -687,14 +691,13 @@ public class PixivServiceImpl implements PixivService {
                 continue;
             }
 
-            // 获取该图片组中的所有图片，展开为独立的Picture对象
-            for (int i = 0; i < pageCount; i++) {
-                Picture resultPicture = pixivUtils.getResultPicture(i, picture);
-                if (resultPicture != null) {
-                    resultPictureList.add(resultPicture);
-                } else {
-                    log.error("获取图片ID {} 第{}页的数据失败", picture.getPictureId(), i);
-                }
+            // 图片组按每页真实地址展开为独立 Picture，pageCount 以接口数据为准
+            picture.setPageCount(pageCount);
+            List<Picture> pagePictureList = pixivUtils.buildPagePictures(picture);
+            if (pagePictureList.isEmpty()) {
+                log.error("获取图片ID {} 的分页数据失败", picture.getPictureId());
+            } else {
+                resultPictureList.addAll(pagePictureList);
             }
         }
         return false;
@@ -726,10 +729,10 @@ public class PixivServiceImpl implements PixivService {
 
         for (Picture picture : pictureList) {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                try (InputStream inputStream = pixivUtils.getInputStream(picture)) {
-                    if (inputStream != null) {
+                try (PictureResourceDto pictureResource = pixivUtils.openPictureResource(picture)) {
+                    if (pictureResource != null) {
                         String downloadDir = baseDownloadDir + "\\" + SourceConstant.PIXIV_SOURCE + "\\" + picture.getUserName() + "-" + picture.getUserId() + "\\";
-                        boolean isDownloaded = PictureUtils.downloadPicture(downloadDir, picture, inputStream, SourceConstant.PIXIV_SOURCE, useUserMode);
+                        boolean isDownloaded = PictureUtils.downloadPicture(downloadDir, picture, pictureResource, SourceConstant.PIXIV_SOURCE, useUserMode);
 
                         if (isDownloaded) {
                             log.info("{}的第{}张图片下载完成，剩余{}张图片等待下载",

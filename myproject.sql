@@ -36,6 +36,7 @@ CREATE TABLE `user`
     `user_name` varchar(255) DEFAULT NULL,
     `sort`      int          DEFAULT NULL,
     `type`      varchar(255) DEFAULT NULL,
+    `is_deleted` tinyint(1) NOT NULL DEFAULT '0',
     PRIMARY KEY (`id`)
 ) ENGINE = InnoDB;
 

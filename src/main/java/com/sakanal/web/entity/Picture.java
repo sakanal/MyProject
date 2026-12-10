@@ -4,11 +4,13 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.sakanal.web.dto.UgoiraFrameDto;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.io.Serializable;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -52,6 +54,13 @@ public class Picture implements Serializable {
 
     @TableField("type")
     private String type;
+
+    /**
+     * 动图帧信息，仅在本次运行内用于把 zip 转成 gif
+     * 不属于 picture 表字段，重试下载时该值为空，会重新查询 ugoira_meta 补齐
+     */
+    @TableField(exist = false)
+    private List<UgoiraFrameDto> ugoiraFrameDtoList;
 
 
     /**

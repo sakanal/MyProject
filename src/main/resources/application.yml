@@ -11,7 +11,8 @@ mybatis-plus:
   global-config:
     db-config:
       id-type: auto
-      logic-delete-value:
+      logic-delete-value: 1
+      logic-not-delete-value: 0
 system:
   open-proxy: true
   proxyHost: 127.0.0.1
@@ -27,6 +28,9 @@ system:
     # 账号与密码成对使用，一并只保留在 application-local.yml
     username: ${PIXIV_USERNAME}
     password: ${PIXIV_PASSWORD}
+    # 动图转 gif 的调色板采样精度：1 最准最慢，30 最快最粗糙，有效区间 1~30
+    # 体积几乎不受影响，该值主要用编码耗时换色彩准确度，5 为默认值
+    gif-quality: 5
   thread:
     # 下载与详情抓取的并发上限，控制在 3~5 避免触发 pixiv 限流
     # 任务队列接近无界，实际并发以核心线程数为准
