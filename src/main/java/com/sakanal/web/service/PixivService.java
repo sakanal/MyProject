@@ -7,9 +7,9 @@ public interface PixivService {
     /**
      * 根据作者 Id 进行完全下载
      *
-     * @param userId 作者 Id
+     * @param artistId 作者 Id
      */
-    void downloadByUserId(Long userId);
+    void downloadByArtistId(Long artistId);
 
     /**
      * 全量更新，根据数据中的数据获取以及下载的作者数据，并以此为基准获取该作者为下载/记录的画作
@@ -27,26 +27,26 @@ public interface PixivService {
     void updateByNow();
 
     /**
-     * 更改数据库以及本地存储的文件夹中的用户名
+     * 更改数据库以及本地存储的文件夹中的画师名
      *
-     * @param userId   作者 Id
-     * @param userName 用户名
+     * @param artistId   作者 Id
+     * @param artistName 画师名
      * @return 是否成功
      */
-    boolean changeUserName(Long userId, String userName);
+    boolean changeArtistName(Long artistId, String artistName);
 
     /**
      * 保存作者数据到数据中
      *
-     * @param userId 作者 Id
+     * @param artistId 作者 Id
      * @return 是否成功
      */
-    boolean saveUser(Long userId);
+    boolean saveArtist(Long artistId);
 
     /**
      * 重置画作状态
      *
-     * @param pictureId 画作 Id
+     * @param sourceArtworkId 画作 Id
      */
-    void resetState(Long pictureId);
+    void resetState(Long sourceArtworkId);
 }

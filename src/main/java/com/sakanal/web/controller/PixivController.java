@@ -4,9 +4,9 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.sakanal.web.aspect.TakeLock;
 import com.sakanal.web.config.MyPixivConfig;
 import com.sakanal.web.dto.PixivConfigUpdateDto;
-import com.sakanal.web.entity.User;
+import com.sakanal.web.entity.Artist;
 import com.sakanal.web.service.PixivService;
-import com.sakanal.web.service.UserService;
+import com.sakanal.web.service.ArtistService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -32,27 +32,27 @@ public class PixivController {
     @Resource
     private PixivService pixivService;
     @Resource
-    private UserService userService;
+    private ArtistService artistService;
     @Resource
     private MyPixivConfig myPixivConfig;
 
     /**
-     * 根据用户ID下载画师的所有作品
+     * 根据画师 ID 下载该画师的全部作品
      * 
-     * @param userId 画师的Pixiv用户ID
+     * @param artistId 画师的 Pixiv ID
      * @return 操作状态信息
      */
     @TakeLock(lockName = "pixivLock")
-    @RequestMapping("/downloadById/{userId}")
-    public String downloadById(@PathVariable("userId") Long userId) {
-        User user = userService.getOne(new LambdaQueryWrapper<User>().eq(User::getUserId, userId));
+    @RequestMapping("/downloadById/{artistId}")
+    public String downloadById(@PathVariable("artistId") Long artistId) {
+        Artist artist = artistService.getOne(new LambdaQueryWrapper<Artist>().eq(Artist::getSourceArtistId, artistId));
         String msg;
-        if (user != null) {
+        if (artist != null) {
             msg = "该画师已记录，开始尝试更新";
         } else {
             msg = "开始下载";
         }
-        pixivService.downloadByUserId(userId);
+        pixivService.downloadByArtistId(artistId);
         return msg;
     }
 
@@ -83,18 +83,18 @@ public class PixivController {
     /**
      * 保存画师信息到数据库
      * 
-     * @param userId 画师的Pixiv用户ID
+     * @param artistId 画师的 Pixiv ID
      * @return 操作结果信息
      */
     @TakeLock(lockName = "pixivLock")
-    @RequestMapping("/saveUser/{userId}")
-    public String saveUser(@PathVariable("userId")Long userId){
-        List<User> userList = userService.list(new LambdaQueryWrapper<User>().eq(User::getUserId, userId).last("LIMIT 1"));
+    @RequestMapping("/saveArtist/{artistId}")
+    public String saveArtist(@PathVariable("artistId")Long artistId){
+        List<Artist> artistList = artistService.list(new LambdaQueryWrapper<Artist>().eq(Artist::getSourceArtistId, artistId).last("LIMIT 1"));
         String msg;
-        if (!userList.isEmpty()){
+        if (!artistList.isEmpty()){
             msg="该画师已记录";
         }else {
-            msg = pixivService.saveUser(userId)?"保存成功":"保存失败";
+            msg = pixivService.saveArtist(artistId)?"保存成功":"保存失败";
         }
         return msg;
     }
@@ -103,13 +103,13 @@ public class PixivController {
      * 重置指定图片的下载状态为失败状态
      * 用于手动触发重新下载
      * 
-     * @param pictureId 图片ID
+     * @param sourceArtworkId 图片ID
      * @return 操作状态信息
      */
     @TakeLock(lockName = "pixivLock")
-    @RequestMapping("/resetState/{pictureId}")
-    public String resetState(@PathVariable("pictureId")Long pictureId){
-        pixivService.resetState(pictureId);
+    @RequestMapping("/resetState/{sourceArtworkId}")
+    public String resetState(@PathVariable("sourceArtworkId")Long sourceArtworkId){
+        pixivService.resetState(sourceArtworkId);
         return "重置状态完成";
     }
 

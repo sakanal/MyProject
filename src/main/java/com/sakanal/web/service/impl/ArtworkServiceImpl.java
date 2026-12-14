@@ -1,9 +1,9 @@
 package com.sakanal.web.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.sakanal.web.entity.Picture;
-import com.sakanal.web.mapper.PictureMapper;
-import com.sakanal.web.service.PictureService;
+import com.sakanal.web.entity.Artwork;
+import com.sakanal.web.mapper.ArtworkMapper;
+import com.sakanal.web.service.ArtworkService;
 import org.springframework.stereotype.Service;
 
 /**
@@ -15,6 +15,6 @@ import org.springframework.stereotype.Service;
  * @since 2023-01-13
  */
 @Service
-public class PictureServiceImpl extends ServiceImpl<PictureMapper, Picture> implements PictureService {
+public class ArtworkServiceImpl extends ServiceImpl<ArtworkMapper, Artwork> implements ArtworkService {
 
 }

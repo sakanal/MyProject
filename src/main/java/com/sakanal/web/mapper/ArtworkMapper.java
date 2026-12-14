@@ -1,7 +1,7 @@
 package com.sakanal.web.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
-import com.sakanal.web.entity.User;
+import com.sakanal.web.entity.Artwork;
 import org.apache.ibatis.annotations.Mapper;
 
 /**
@@ -13,6 +13,6 @@ import org.apache.ibatis.annotations.Mapper;
  * @since 2023-01-13
  */
 @Mapper
-public interface UserMapper extends BaseMapper<User> {
+public interface ArtworkMapper extends BaseMapper<Artwork> {
 
 }

@@ -1,15 +1,15 @@
 package com.sakanal.web.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.sakanal.web.constant.PictureStatusConstant;
+import com.sakanal.web.constant.ArtworkStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
-import com.sakanal.web.entity.Picture;
-import com.sakanal.web.entity.User;
-import com.sakanal.web.service.PictureService;
-import com.sakanal.web.service.UserService;
+import com.sakanal.web.entity.Artwork;
+import com.sakanal.web.entity.Artist;
+import com.sakanal.web.service.ArtworkService;
+import com.sakanal.web.service.ArtistService;
 import com.sakanal.web.service.YandeService;
 import com.sakanal.web.util.MySslUtils;
-import com.sakanal.web.util.PictureUtils;
+import com.sakanal.web.util.ArtworkUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
@@ -53,9 +53,9 @@ public class YandeServiceImpl implements YandeService {
     private String baseDownloadDir;
 
     @Resource
-    private UserService userService;
+    private ArtistService artistService;
     @Resource
-    private PictureService pictureService;
+    private ArtworkService artworkService;
 
     @Resource
     private ThreadPoolExecutor executor;
@@ -68,7 +68,7 @@ public class YandeServiceImpl implements YandeService {
      * 3. 创建下载目录
      * 4. 并发下载所有页面的图片
      *
-     * @param tags 搜索标签，最终会作为用户名使用
+     * @param tags 搜索标签，最终会作为画师名使用
      */
     @Override
     public void download(String tags) {
@@ -105,16 +105,16 @@ public class YandeServiceImpl implements YandeService {
      */
     private void downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
         List<CompletableFuture<Void>> pageFutures = new ArrayList<>();
-        List<Picture> allUpdatedPictures = Collections.synchronizedList(new ArrayList<>());
+        List<Artwork> allUpdatedArtworks = Collections.synchronizedList(new ArrayList<>());
 
         for (int page = 1; page <= pages; page++) {
             CompletableFuture<Void> pageFuture = processSinglePage(
-                    baseUrl, tags, tempDownloadDir, page, allUpdatedPictures);
+                    baseUrl, tags, tempDownloadDir, page, allUpdatedArtworks);
             pageFutures.add(pageFuture);
         }
 
         CompletableFuture.allOf(pageFutures.toArray(new CompletableFuture[0])).join();
-        updateDatabase(allUpdatedPictures);
+        updateDatabase(allUpdatedArtworks);
     }
 
     /**
@@ -125,28 +125,28 @@ public class YandeServiceImpl implements YandeService {
      * @param tags                搜索标签
      * @param tempDownloadDir     临时下载目录路径
      * @param currentPage         当前页码
-     * @param allUpdatedPictures  所有更新的图片列表（线程安全）
+     * @param allUpdatedArtworks  所有更新的图片列表（线程安全）
      * @return CompletableFuture对象
      */
     private CompletableFuture<Void> processSinglePage(
             String baseUrl, String tags, String tempDownloadDir, int currentPage,
-            List<Picture> allUpdatedPictures) {
+            List<Artwork> allUpdatedArtworks) {
 
-        return CompletableFuture.<List<Picture>>supplyAsync(() -> {
+        return CompletableFuture.<List<Artwork>>supplyAsync(() -> {
                     String pageUrl = baseUrl + "&page=" + currentPage;
                     Document document = getDocumentWithRetry(pageUrl, "获取页面数据");
                     if (document == null) {
                         return Collections.emptyList();
                     }
-                    List<Picture> pictures = initPictureList(document, tags);
-                    return pictures != null ? pictures : Collections.emptyList();
+                    List<Artwork> artworks = initArtworkList(document, tags);
+                    return artworks != null ? artworks : Collections.emptyList();
                 }, executor)
                 // 必须用 thenCompose 把下载阶段串成异步链，不能在池内 join 等待池内任务，否则线程池会被自己饿死
-                .thenComposeAsync(pictures -> {
-                    if (pictures.isEmpty()) {
+                .thenComposeAsync(artworks -> {
+                    if (artworks.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    return downloadPicturesForPage(pictures, currentPage, tempDownloadDir, allUpdatedPictures);
+                    return downloadArtworksForPage(artworks, currentPage, tempDownloadDir, allUpdatedArtworks);
                 }, executor);
     }
 
@@ -155,49 +155,49 @@ public class YandeServiceImpl implements YandeService {
      * 使用线程池并发下载该页面的所有图片
      * 返回未完成的Future，由调用方组合等待，禁止在本方法内部阻塞等待
      *
-     * @param pictures           图片列表
+     * @param artworks           图片列表
      * @param currentPage        当前页码
      * @param tempDownloadDir    临时下载目录路径
-     * @param allUpdatedPictures 所有更新的图片列表（线程安全）
+     * @param allUpdatedArtworks 所有更新的图片列表（线程安全）
      * @return 该页全部图片下载完成（含批量落库）的Future
      */
-    private CompletableFuture<Void> downloadPicturesForPage(
-            List<Picture> pictures, int currentPage, String tempDownloadDir,
-            List<Picture> allUpdatedPictures) {
+    private CompletableFuture<Void> downloadArtworksForPage(
+            List<Artwork> artworks, int currentPage, String tempDownloadDir,
+            List<Artwork> allUpdatedArtworks) {
 
-        List<CompletableFuture<Void>> pictureFutures = new ArrayList<>();
-        List<Picture> picturesToUpdate = Collections.synchronizedList(new ArrayList<>());
+        List<CompletableFuture<Void>> artworkFutures = new ArrayList<>();
+        List<Artwork> artworksToUpdate = Collections.synchronizedList(new ArrayList<>());
 
-        for (int i = 0; i < pictures.size(); i++) {
+        for (int i = 0; i < artworks.size(); i++) {
             final int currentIndex = i;
-            final Picture picture = pictures.get(i);
+            final Artwork artwork = artworks.get(i);
 
-            CompletableFuture<Void> pictureFuture = CompletableFuture.runAsync(() -> {
+            CompletableFuture<Void> artworkFuture = CompletableFuture.runAsync(() -> {
                 log.info("第{}页，第{}张图片开始下载", currentPage, currentIndex + 1);
 
-                boolean needUpdateUrl = isPictureInfoUrl(picture);
-                boolean downloadResult = download(picture, tempDownloadDir);
+                boolean needUpdateUrl = isArtworkInfoUrl(artwork);
+                boolean downloadResult = download(artwork, tempDownloadDir);
 
                 if (downloadResult) {
                     log.info("第{}页，第{}张图片完成", currentPage, currentIndex + 1);
-                    picture.setStatus(PictureStatusConstant.SUCCESS_STATUS);
+                    artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
                 } else {
                     log.info("存入失败队列，等待后续下载");
-                    picture.setStatus(PictureStatusConstant.FAIL_STATUS);
+                    artwork.setStatus(ArtworkStatusConstant.FAIL_STATUS);
                 }
 
                 if (needUpdateUrl) {
-                    picturesToUpdate.add(picture);
+                    artworksToUpdate.add(artwork);
                 }
-                allUpdatedPictures.add(picture);
+                allUpdatedArtworks.add(artwork);
             }, executor);
-            pictureFutures.add(pictureFuture);
+            artworkFutures.add(artworkFuture);
         }
 
-        return CompletableFuture.allOf(pictureFutures.toArray(new CompletableFuture[0]))
+        return CompletableFuture.allOf(artworkFutures.toArray(new CompletableFuture[0]))
                 .thenRun(() -> {
-                    if (!picturesToUpdate.isEmpty()) {
-                        pictureService.updateBatchById(picturesToUpdate);
+                    if (!artworksToUpdate.isEmpty()) {
+                        artworkService.updateBatchById(artworksToUpdate);
                     }
                 });
     }
@@ -206,41 +206,41 @@ public class YandeServiceImpl implements YandeService {
      * 批量更新数据库
      * 更新所有下载完成的图片状态
      *
-     * @param allUpdatedPictures 所有更新的图片列表
+     * @param allUpdatedArtworks 所有更新的图片列表
      */
-    private void updateDatabase(List<Picture> allUpdatedPictures) {
-        if (!allUpdatedPictures.isEmpty()) {
-            pictureService.updateBatchById(allUpdatedPictures);
+    private void updateDatabase(List<Artwork> allUpdatedArtworks) {
+        if (!allUpdatedArtworks.isEmpty()) {
+            artworkService.updateBatchById(allUpdatedArtworks);
         }
     }
 
     @Override
     public void againDownload() {
         // 获取数据中状态为 default 和 fail 的数据
-        List<Picture> pictureList = pictureService.list(new LambdaQueryWrapper<Picture>()
-                .eq(Picture::getType, YANDE_SOURCE)
-                .and(query -> query.eq(Picture::getStatus, PictureStatusConstant.DEFAULT_STATUS)
-                        .or().eq(Picture::getStatus, PictureStatusConstant.FAIL_STATUS)));
-        if (pictureList != null && !pictureList.isEmpty()) {
+        List<Artwork> artworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
+                .eq(Artwork::getSource, YANDE_SOURCE)
+                .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
+                        .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS)));
+        if (artworkList != null && !artworkList.isEmpty()) {
             if (!initSsl()) {
                 return;
             }
-            log.info("当前有{}图片需要进行补充下载", pictureList.size());
+            log.info("当前有{}图片需要进行补充下载", artworkList.size());
             AtomicInteger count = new AtomicInteger(1);
             List<CompletableFuture<Void>> futures = new ArrayList<>();
-            List<Picture> updatedPictures = Collections.synchronizedList(new ArrayList<>());
+            List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
 
-            for (Picture picture : pictureList) {
+            for (Artwork artwork : artworkList) {
                 CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                    String tempDownloadDir = this.baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + picture.getUserName() + "\\";
+                    String tempDownloadDir = this.baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + artwork.getArtistName() + "\\";
                     // 如果src是页面数据会去获取实际的图片数据，如果src是图片数据则直接进行下载
-                    if (download(picture, tempDownloadDir)) {
+                    if (download(artwork, tempDownloadDir)) {
                         log.info("第{}张图片完成下载", count.getAndIncrement());
-                        picture.setStatus(PictureStatusConstant.SUCCESS_STATUS);
+                        artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
                     } else {
                         log.error("第{}张图片下载失败", count.getAndIncrement());
                     }
-                    updatedPictures.add(picture);
+                    updatedArtworks.add(artwork);
                 }, executor);
                 futures.add(future);
             }
@@ -248,8 +248,8 @@ public class YandeServiceImpl implements YandeService {
             // 等待所有下载任务完成
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
 
-            if (!updatedPictures.isEmpty()) {
-                pictureService.updateBatchById(updatedPictures);
+            if (!updatedArtworks.isEmpty()) {
+                artworkService.updateBatchById(updatedArtworks);
             }
         } else {
             log.info("暂无图片需要补充下载");
@@ -258,9 +258,9 @@ public class YandeServiceImpl implements YandeService {
 
     @Override
     public void update() {
-        List<User> userList = userService.list(new LambdaQueryWrapper<User>().eq(User::getType, YANDE_SOURCE));
-        if (userList != null && !userList.isEmpty()) {
-            userList.forEach(user -> download(user.getUserName()));
+        List<Artist> artistList = artistService.list(new LambdaQueryWrapper<Artist>().eq(Artist::getSource, YANDE_SOURCE));
+        if (artistList != null && !artistList.isEmpty()) {
+            artistList.forEach(artist -> download(artist.getArtistName()));
         }
     }
 
@@ -289,31 +289,31 @@ public class YandeServiceImpl implements YandeService {
                 log.info("创建文件夹失败，请检查路径是否正确");
                 total = 0;
             } else {
-                createUserIfNotExists(tags);
+                createArtistIfNotExists(tags);
             }
         } else {
             //文件夹存在，过去曾经下载过该tags
             //从数据库中获取到下载失败/默认状态的图片进行再次下载
-            LambdaQueryWrapper<Picture> lambdaQueryWrapper = new LambdaQueryWrapper<Picture>()
-                    .eq(Picture::getType, YANDE_SOURCE)
-                    .eq(Picture::getUserName, tags)
-                    .and(query -> query.eq(Picture::getStatus, PictureStatusConstant.DEFAULT_STATUS)
-                            .or().eq(Picture::getStatus, PictureStatusConstant.FAIL_STATUS));
-            List<Picture> pictureList = pictureService.list(lambdaQueryWrapper);
-            if (!pictureList.isEmpty()) {
+            LambdaQueryWrapper<Artwork> lambdaQueryWrapper = new LambdaQueryWrapper<Artwork>()
+                    .eq(Artwork::getSource, YANDE_SOURCE)
+                    .eq(Artwork::getArtistName, tags)
+                    .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
+                            .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS));
+            List<Artwork> artworkList = artworkService.list(lambdaQueryWrapper);
+            if (!artworkList.isEmpty()) {
                 log.info("重新下载失败的图片");
                 List<CompletableFuture<Void>> futures = new ArrayList<>();
-                List<Picture> updatedPictures = Collections.synchronizedList(new ArrayList<>());
+                List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
 
-                for (Picture picture : pictureList) {
+                for (Artwork artwork : artworkList) {
                     CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                        log.info("补充下载：{}开始下载", picture.getPictureId());
-                        if (download(picture, downloadDir)) {
-                            log.info("补充下载：{}下载成功", picture.getPictureId());
-                            picture.setStatus(PictureStatusConstant.SUCCESS_STATUS);
-                            updatedPictures.add(picture);
+                        log.info("补充下载：{}开始下载", artwork.getSourceArtworkId());
+                        if (download(artwork, downloadDir)) {
+                            log.info("补充下载：{}下载成功", artwork.getSourceArtworkId());
+                            artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
+                            updatedArtworks.add(artwork);
                         } else {
-                            log.info("补充下载：{}下载失败，等待后续下载", picture.getPictureId());
+                            log.info("补充下载：{}下载失败，等待后续下载", artwork.getSourceArtworkId());
                         }
                     }, executor);
                     futures.add(future);
@@ -321,8 +321,8 @@ public class YandeServiceImpl implements YandeService {
 
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
 
-                if (!updatedPictures.isEmpty()) {
-                    pictureService.updateBatchById(updatedPictures);
+                if (!updatedArtworks.isEmpty()) {
+                    artworkService.updateBatchById(updatedArtworks);
                 }
             }
         }
@@ -338,106 +338,107 @@ public class YandeServiceImpl implements YandeService {
      * @param tags     搜索标签/作者名
      * @return 数据库没有下载记录的图片数据列表，如果没有新图片返回null
      */
-    private List<Picture> initPictureList(Document document, String tags) {
+    private List<Artwork> initArtworkList(Document document, String tags) {
         Elements li = Objects.requireNonNull(document.getElementById("post-list-posts")).getElementsByTag("li");
         log.info("当前页面有{}张图片", li.size());
-        User user = userService.getOne(new LambdaQueryWrapper<User>()
-                .eq(User::getUserName, tags)
-                .eq(User::getType, YANDE_SOURCE)
+        Artist artist = artistService.getOne(new LambdaQueryWrapper<Artist>()
+                .eq(Artist::getArtistName, tags)
+                .eq(Artist::getSource, YANDE_SOURCE)
                 .last("limit 1"));
-        if (user == null) {
+        if (artist == null) {
             log.error("未找到用户: {}", tags);
             return null;
         }
-        Long id = user.getId();
-        List<Picture> pictureList = new ArrayList<>();
+        Long id = artist.getId();
+        List<Artwork> artworkList = new ArrayList<>();
         for (Element element : li) {
             //获取图片id
-            String pictureId = element.attr("id").replace("p", "");
+            String sourceArtworkId = element.attr("id").replace("p", "");
             //获取图片路径 /post/show/1046310
             String href = element.getElementsByTag("a").get(0).attr("href");
 
-            Picture picture = new Picture();
-            picture.setUserId(id);
-            picture.setSrc(SourceConstant.YANDE_URL + href);
-            picture.setPictureId(Long.valueOf(pictureId));
-            picture.setUserName(tags);
-            picture.setPageCount(1);
-            picture.setStatus(PictureStatusConstant.DEFAULT_STATUS);
-            picture.setType(YANDE_SOURCE);
-            pictureList.add(picture);
+            Artwork artwork = new Artwork();
+            artwork.setArtistSourceId(id);
+            artwork.setSourceUrl(SourceConstant.YANDE_URL + href);
+            artwork.setSourceArtworkId(Long.valueOf(sourceArtworkId));
+            artwork.setArtistName(tags);
+            artwork.setPageNo(1);
+            artwork.setTotalPageCount(1);
+            artwork.setStatus(ArtworkStatusConstant.DEFAULT_STATUS);
+            artwork.setSource(YANDE_SOURCE);
+            artworkList.add(artwork);
         }
 
-        if (pictureList.isEmpty()) {
+        if (artworkList.isEmpty()) {
             log.info("该页没有图片数据");
             return null;
         }
 
-        List<Picture> dataSourcePictureList = pictureService.list(new LambdaQueryWrapper<Picture>()
-                .eq(Picture::getUserName, tags)
-                .eq(Picture::getType, YANDE_SOURCE)
-                .in(Picture::getPictureId, pictureList.stream().map(Picture::getPictureId).collect(Collectors.toList())));
+        List<Artwork> dataSourceArtworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
+                .eq(Artwork::getArtistName, tags)
+                .eq(Artwork::getSource, YANDE_SOURCE)
+                .in(Artwork::getSourceArtworkId, artworkList.stream().map(Artwork::getSourceArtworkId).collect(Collectors.toList())));
 
-        if (!dataSourcePictureList.isEmpty()) {
-            Set<Long> existingIds = dataSourcePictureList.stream().map(Picture::getPictureId).collect(Collectors.toSet());
-            pictureList.removeIf(pic -> existingIds.contains(pic.getPictureId()));
+        if (!dataSourceArtworkList.isEmpty()) {
+            Set<Long> existingIds = dataSourceArtworkList.stream().map(Artwork::getSourceArtworkId).collect(Collectors.toSet());
+            artworkList.removeIf(pic -> existingIds.contains(pic.getSourceArtworkId()));
         }
 
-        if (!pictureList.isEmpty()) {
-            boolean saveBatch = pictureService.saveBatch(pictureList);
+        if (!artworkList.isEmpty()) {
+            boolean saveBatch = artworkService.saveBatch(artworkList);
             log.info("图片数据持久化:{}", (saveBatch ? "成功" : "失败"));
         } else {
             log.info("该页数据过去已经下载完成");
             return null;
         }
 
-        return pictureList;
+        return artworkList;
     }
 
     /**
      * 下载图片
      * 如果图片src存储的是图片详细页面URL，则先获取实际的图片网络地址并更新数据库
      *
-     * @param picture     图片数据
+     * @param artwork     图片数据
      * @param downloadDir 下载目录路径
      * @return 下载是否成功
      */
-    private boolean download(Picture picture, String downloadDir) {
-        boolean check = isPictureInfoUrl(picture);
+    private boolean download(Artwork artwork, String downloadDir) {
+        boolean check = isArtworkInfoUrl(artwork);
         if (check) {
-            boolean pictureInfo = getPictureInfo(picture);
-            if (!pictureInfo) {
+            boolean artworkInfo = getArtworkInfo(artwork);
+            if (!artworkInfo) {
                 return false;
             }
         }
-        return PictureUtils.downloadPicture(downloadDir, picture, null, YANDE_SOURCE);
+        return ArtworkUtils.downloadArtwork(downloadDir, artwork, null, YANDE_SOURCE);
 
     }
 
     /**
      * 检测src是图片的详细页面URL还是直接的图片网络地址
      *
-     * @param picture 图片数据，使用src属性进行判断
+     * @param artwork 图片数据，使用src属性进行判断
      * @return true-是图片详细页面的URL，需要进一步解析
      *         false-是直接的图片网络地址，可以直接下载
      */
-    private boolean isPictureInfoUrl(Picture picture) {
+    private boolean isArtworkInfoUrl(Artwork artwork) {
         //https://files.yande.re/image/f9fcee6e7b8dd0cbf2d291d8b485d0a2/yande.re%201021573%20bondage%20breasts%20censored%20cum%20dress%20extreme_content%20garter%20iijima_masashi%20nipples%20no_bra%20nopan%20pussy%20pussy_juice%20skirt_lift%20tentacles%20wet%20wings.png
         //https://yande.re//post/show/1021572
-        String src = picture.getSrc();
+        String sourceUrl = artwork.getSourceUrl();
         String regex = ".*files.yande.re.*";
-        return !Pattern.matches(regex, src);
+        return !Pattern.matches(regex, sourceUrl);
     }
 
     /**
      * 从图片详细页面中获取图片的网络地址
      * 优先获取PNG格式的图片，如果没有则获取高分辨率版本（highres）
      *
-     * @param picture 图片数据，src需要为图片页面URL，例如：<a href="https://yande.re//post/show/1026154"/>
+     * @param artwork 图片数据，src需要为图片页面URL，例如：<a href="https://yande.re//post/show/1026154"/>
      * @return 是否成功获取到图片地址
      */
-    private boolean getPictureInfo(Picture picture) {
-        Document documentImage = getDocument(picture.getSrc(), "获取图片详细信息");
+    private boolean getArtworkInfo(Artwork artwork) {
+        Document documentImage = getDocument(artwork.getSourceUrl(), "获取图片详细信息");
         if (documentImage == null) {
             return false;
         }
@@ -445,12 +446,12 @@ public class YandeServiceImpl implements YandeService {
         Element elementById = documentImage.getElementById("png");
         if (elementById != null) {
             String href = elementById.attr("href");
-            picture.setSrc(href);
+            artwork.setSourceUrl(href);
         } else {
             elementById = documentImage.getElementById("highres");
             if (elementById != null) {
                 String href = elementById.attr("href");
-                picture.setSrc(href);
+                artwork.setSourceUrl(href);
             } else {
                 log.error("检查网站是否更新，未找到图片下载链接");
                 return false;
@@ -516,22 +517,22 @@ public class YandeServiceImpl implements YandeService {
     }
 
     /**
-     * 如果用户不存在则创建
-     * 用于在首次下载某个标签的图片时创建对应的用户记录
+     * 如果画师不存在则创建
+     * 用于在首次下载某个标签的作品时创建对应的画师记录
      *
-     * @param userName 用户名（标签名）
+     * @param artistName 画师名（标签名）
      */
-    private void createUserIfNotExists(String userName) {
-        User existingUser = userService.getOne(new LambdaQueryWrapper<User>()
-                .eq(User::getUserName, userName)
-                .eq(User::getType, YANDE_SOURCE)
+    private void createArtistIfNotExists(String artistName) {
+        Artist existingArtist = artistService.getOne(new LambdaQueryWrapper<Artist>()
+                .eq(Artist::getArtistName, artistName)
+                .eq(Artist::getSource, YANDE_SOURCE)
                 .last("limit 1"));
-        if (existingUser == null) {
-            User user = new User();
-            user.setUserName(userName);
-            user.setType(YANDE_SOURCE);
-            userService.save(user);
-            log.info("创建用户{}成功", userName);
+        if (existingArtist == null) {
+            Artist artist = new Artist();
+            artist.setArtistName(artistName);
+            artist.setSource(YANDE_SOURCE);
+            artistService.save(artist);
+            log.info("创建画师{}成功", artistName);
         }
     }
 }

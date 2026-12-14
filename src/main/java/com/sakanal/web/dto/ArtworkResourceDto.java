@@ -17,7 +17,7 @@ import java.io.InputStream;
  */
 @Getter
 @AllArgsConstructor
-public class PictureResourceDto implements Closeable {
+public class ArtworkResourceDto implements Closeable {
 
     /**
      * 已建立的图片数据流，由调用方负责关闭

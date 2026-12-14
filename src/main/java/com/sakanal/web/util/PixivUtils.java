@@ -4,12 +4,12 @@ import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.sakanal.web.config.MyPixivConfig;
-import com.sakanal.web.constant.PictureStatusConstant;
+import com.sakanal.web.constant.ArtworkStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
-import com.sakanal.web.dto.PictureResourceDto;
+import com.sakanal.web.dto.ArtworkResourceDto;
 import com.sakanal.web.dto.UgoiraFrameDto;
 import com.sakanal.web.dto.UgoiraMetaDto;
-import com.sakanal.web.entity.Picture;
+import com.sakanal.web.entity.Artwork;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
@@ -44,9 +44,6 @@ public class PixivUtils {
     /**
      * 数字匹配正则表达式，用于从JSON中提取图片ID等数字信息
      */
-    /**
-     * 数字匹配正则表达式，用于从JSON中提取图片ID等数字信息
-     */
     public static Pattern NUMBER_PATTERN = Pattern.compile("[0-9]+");
 
     @Resource
@@ -59,15 +56,15 @@ public class PixivUtils {
      * 获取指定画师的所有作品ID列表
      * 通过调用Pixiv的Ajax接口获取画师的所有作品信息
      *
-     * @param userId   画师的Pixiv用户ID
-     * @param userName 画师的用户名
-     * @return 作品列表，包含userId、userName、pictureId、pageCount、type、status等基础信息
+     * @param artistId   画师的Pixiv用户ID
+     * @param artistName 画师的用户名
+     * @return 作品列表，包含artistSourceId、artistName、sourceArtworkId、pageNo、source、status等基础信息
      *         如果获取失败则返回null
      */
-    public List<Picture> initPictureList(Long userId, String userName) {
-        String allPictureAjaxUrl = "https://www.pixiv.net/ajax/user/" + userId + "/profile/all";
+    public List<Artwork> initArtworkList(Long artistId, String artistName) {
+        String allArtworkAjaxUrl = "https://www.pixiv.net/ajax/user/" + artistId + "/profile/all";
 
-        try (InputStream inputStream = getInputStream(allPictureAjaxUrl)) {
+        try (InputStream inputStream = getInputStream(allArtworkAjaxUrl)) {
             if (inputStream == null) {
                 return null;
             }
@@ -85,19 +82,20 @@ public class PixivUtils {
 
             Object illusts = bodyObj.get("illusts");
             Matcher matcher = NUMBER_PATTERN.matcher(illusts.toString());
-            List<Picture> pictureList = new ArrayList<>();
+            List<Artwork> artworkList = new ArrayList<>();
             while (matcher.find()) {
-                String pictureId = matcher.group();
-                Picture picture = new Picture();
-                picture.setUserId(userId);
-                picture.setUserName(userName);
-                picture.setPictureId(Long.valueOf(pictureId));
-                picture.setPageCount(1);
-                picture.setType(SourceConstant.PIXIV_SOURCE);
-                picture.setStatus(PictureStatusConstant.DEFAULT_STATUS);
-                pictureList.add(picture);
+                String sourceArtworkId = matcher.group();
+                Artwork artwork = new Artwork();
+                artwork.setArtistSourceId(artistId);
+                artwork.setArtistName(artistName);
+                artwork.setSourceArtworkId(Long.valueOf(sourceArtworkId));
+                artwork.setPageNo(1);
+                artwork.setTotalPageCount(1);
+                artwork.setSource(SourceConstant.PIXIV_SOURCE);
+                artwork.setStatus(ArtworkStatusConstant.DEFAULT_STATUS);
+                artworkList.add(artwork);
             }
-            return pictureList;
+            return artworkList;
         } catch (IOException e) {
             log.error("获取所有作品数据失败", e);
             return null;
@@ -109,11 +107,11 @@ public class PixivUtils {
      * 获取画师的用户名
      * 通过调用Pixiv的用户资料接口获取画师的显示名称
      *
-     * @param userId 画师的Pixiv用户ID
+     * @param artistId 画师的Pixiv用户ID
      * @return 画师的用户名（已去除" - pixiv"后缀），获取失败返回null
      */
-    public String getUserName(Long userId) {
-        String ajaxUrl = "https://www.pixiv.net/ajax/user/" + userId + "/profile/top";
+    public String getArtistName(Long artistId) {
+        String ajaxUrl = "https://www.pixiv.net/ajax/user/" + artistId + "/profile/top";
 
         try (InputStream inputStream = getInputStream(ajaxUrl)) {
             if (inputStream == null) {
@@ -142,99 +140,100 @@ public class PixivUtils {
 
 
     /**
-     * 把图片组展开为每页一个独立的 Picture 对象
+     * 把图片组展开为每页一个独立的 Artwork 对象
      * 每页地址优先由首图地址替换页码得到；地址不含标准页码标识时改调 pages 接口取真实地址
      *
-     * @param picture 图片组首个作品信息，需包含 pictureId、src、pageCount
-     * @return 每页一个 Picture 对象，pageCount 记录页码（从1开始）
+     * @param artwork 图片组首个作品信息，需包含 sourceArtworkId、sourceUrl、totalPageCount
+     * @return 每页一个 Artwork 对象，pageNo 记录页码（从1开始）
      */
-    public List<Picture> buildPagePictures(Picture picture) {
-        int expectedPageCount = picture.getPageCount() == null || picture.getPageCount() < 1 ? 1 : picture.getPageCount();
-        List<String> originalUrlList = resolveOriginalUrlList(picture, expectedPageCount);
+    public List<Artwork> buildPageArtworks(Artwork artwork) {
+        Integer declared = artwork.getTotalPageCount();
+        int expectedPageCount = declared == null || declared < 1 ? 1 : declared;
+        List<String> originalUrlList = resolveOriginalUrlList(artwork, expectedPageCount);
 
         // 地址数量少于声明页数时按实际可用地址展开，避免页码越界导致整组下载失败
         int pageCount = Math.min(expectedPageCount, originalUrlList.size());
         if (pageCount < expectedPageCount) {
-            log.error("作品分页地址不足，按实际地址展开, pictureId={}, 声明页数={}, 实际地址数={}",
-                    picture.getPictureId(), expectedPageCount, originalUrlList.size());
+            log.error("作品分页地址不足，按实际地址展开, sourceArtworkId={}, 声明页数={}, 实际地址数={}",
+                    artwork.getSourceArtworkId(), expectedPageCount, originalUrlList.size());
         }
 
-        List<Picture> pagePictureList = new ArrayList<>(pageCount);
+        List<Artwork> pageArtworkList = new ArrayList<>(pageCount);
         for (int i = 0; i < pageCount; i++) {
-            Picture pagePicture = new Picture();
-            BeanUtils.copyProperties(picture, pagePicture);
-            pagePicture.setSrc(originalUrlList.get(i));
-            pagePicture.setPageCount(i + 1);
-            pagePictureList.add(pagePicture);
+            Artwork pageArtwork = new Artwork();
+            BeanUtils.copyProperties(artwork, pageArtwork);
+            pageArtwork.setSourceUrl(originalUrlList.get(i));
+            pageArtwork.setPageNo(i + 1);
+            pageArtworkList.add(pageArtwork);
         }
-        return pagePictureList;
+        return pageArtworkList;
     }
 
     /**
      * 解析作品每页的原图地址
      * 首图地址带 _p0 时直接替换页码，省掉一次请求；否则以 pages 接口结果为准
      *
-     * @param picture   图片组信息，需包含 pictureId、src
-     * @param pageCount 作品声明的页数
+     * @param artwork   图片组信息，需包含 sourceArtworkId、sourceUrl
+     * @param pageCount 作品声明的总页数
      * @return 原图地址列表，顺序与页序一致
      */
-    private List<String> resolveOriginalUrlList(Picture picture, int pageCount) {
-        String src = picture.getSrc();
+    private List<String> resolveOriginalUrlList(Artwork artwork, int pageCount) {
+        String sourceUrl = artwork.getSourceUrl();
 
-        if (pageCount == 1 && StringUtils.hasText(src)) {
-            return Collections.singletonList(src);
+        if (pageCount == 1 && StringUtils.hasText(sourceUrl)) {
+            return Collections.singletonList(sourceUrl);
         }
 
-        if (!StringUtils.hasText(src)) {
+        if (!StringUtils.hasText(sourceUrl)) {
             // 首图地址缺失时只能依赖 pages 接口
-            return getIllustOriginalUrls(picture.getPictureId());
+            return getIllustOriginalUrls(artwork.getSourceArtworkId());
         }
 
-        if (src.contains("_p0")) {
+        if (sourceUrl.contains("_p0")) {
             List<String> originalUrlList = new ArrayList<>(pageCount);
             for (int i = 0; i < pageCount; i++) {
-                originalUrlList.add(src.replace("_p0", "_p" + i));
+                originalUrlList.add(sourceUrl.replace("_p0", "_p" + i));
             }
             return originalUrlList;
         }
 
         // 地址不含 _p0 时替换页码会得到同一张图，改取 pages 接口的每页真实地址
-        List<String> originalUrlList = getIllustOriginalUrls(picture.getPictureId());
+        List<String> originalUrlList = getIllustOriginalUrls(artwork.getSourceArtworkId());
         if (!originalUrlList.isEmpty()) {
             return originalUrlList;
         }
 
         // pages 接口也失败时退回只下载首图，避免按同一地址重复下载多份
-        log.error("pages接口未取到地址，本次仅下载首图, pictureId={}", picture.getPictureId());
-        return Collections.singletonList(src);
+        log.error("pages接口未取到地址，本次仅下载首图, sourceArtworkId={}", artwork.getSourceArtworkId());
+        return Collections.singletonList(sourceUrl);
     }
 
     /**
      * 获取作品每页的原图地址
      * 调用 Pixiv 的 pages 接口，返回顺序与页序一致
      *
-     * @param pictureId 作品ID
+     * @param sourceArtworkId 作品ID
      * @return 原图地址列表，获取失败返回空列表
      */
-    public List<String> getIllustOriginalUrls(Long pictureId) {
-        String url = "https://www.pixiv.net/ajax/illust/" + pictureId + "/pages";
+    public List<String> getIllustOriginalUrls(Long sourceArtworkId) {
+        String url = "https://www.pixiv.net/ajax/illust/" + sourceArtworkId + "/pages";
         List<String> originalUrlList = new ArrayList<>();
 
         try (InputStream inputStream = getInputStream(url)) {
             if (inputStream == null) {
-                log.error("获取作品分页数据失败, pictureId={}", pictureId);
+                log.error("获取作品分页数据失败, sourceArtworkId={}", sourceArtworkId);
                 return originalUrlList;
             }
 
             String result = getUrlResult(inputStream);
             if (!StringUtils.hasText(result)) {
-                log.error("作品分页数据解析失败, pictureId={}", pictureId);
+                log.error("作品分页数据解析失败, sourceArtworkId={}", sourceArtworkId);
                 return originalUrlList;
             }
 
             JSONObject responseObj = JSONUtil.parseObj(result);
             if (responseObj.getBool("error", false)) {
-                log.error("作品分页接口返回错误, pictureId={}, message={}", pictureId, responseObj.getStr("message"));
+                log.error("作品分页接口返回错误, sourceArtworkId={}, message={}", sourceArtworkId, responseObj.getStr("message"));
                 return originalUrlList;
             }
 
@@ -246,7 +245,7 @@ public class PixivUtils {
                 }
             }
         } catch (Exception e) {
-            log.error("获取作品分页数据出现异常, pictureId=" + pictureId, e);
+            log.error("获取作品分页数据出现异常, sourceArtworkId=" + sourceArtworkId, e);
         }
 
         return originalUrlList;
@@ -294,61 +293,61 @@ public class PixivUtils {
      * 打开图片资源，返回数据流与响应头 Content-Type
      * 首次打开失败时按原有逻辑改取原始链接再试一次
      *
-     * @param picture 图片信息对象，需要包含有效的src属性
+     * @param artwork 图片信息对象，需要包含有效的src属性
      * @return 图片资源，获取失败返回null
      */
-    public PictureResourceDto openPictureResource(Picture picture) {
-        PictureResourceDto pictureResource = openResource(picture.getSrc());
-        if (pictureResource == null) {
+    public ArtworkResourceDto openArtworkResource(Artwork artwork) {
+        ArtworkResourceDto artworkResource = openResource(artwork.getSourceUrl());
+        if (artworkResource == null) {
             // 首次取流失败，尝试换用原始链接，避免缩略图地址失效导致整张图下载失败
             log.error("获取数据失败，尝试获取原始链接");
-            picture.setStatus(PictureStatusConstant.FAIL_STATUS);
+            artwork.setStatus(ArtworkStatusConstant.FAIL_STATUS);
 
-            boolean hasOriginalUrl = getPictureOriginalUrl(picture);
+            boolean hasOriginalUrl = getArtworkOriginalUrl(artwork);
             if (hasOriginalUrl) {
                 // 成功获取到源链接，再次尝试获取资源
-                pictureResource = openResource(picture.getSrc());
-                if (pictureResource == null) {
+                artworkResource = openResource(artwork.getSourceUrl());
+                if (artworkResource == null) {
                     log.error("获取原始链接数据再次失败，此次大概率为网络问题");
                 }
             } else {
-                log.error("获取原始链接失败，pictureId={}", picture.getPictureId());
+                log.error("获取原始链接失败，sourceArtworkId={}", artwork.getSourceArtworkId());
             }
         }
 
-        if (pictureResource == null) {
+        if (artworkResource == null) {
             return null;
         }
 
-        picture.setStatus(PictureStatusConstant.DEFAULT_STATUS);
+        artwork.setStatus(ArtworkStatusConstant.DEFAULT_STATUS);
         // 动图返回的是 zip，帧时长不在文件里，下载后要转 gif 必须先补齐帧列表
-        fillUgoiraFrameListIfNeeded(picture, pictureResource.getContentType());
-        return pictureResource;
+        fillUgoiraFrameListIfNeeded(artwork, artworkResource.getContentType());
+        return artworkResource;
     }
 
     /**
      * 为动图补齐帧列表
-     * 解析阶段已经把帧列表放进 Picture 时不会重复请求；重试下载时实体来自数据库，这里再查一次
+     * 解析阶段已经把帧列表放进 Artwork 时不会重复请求；重试下载时实体来自数据库，这里再查一次
      *
-     * @param picture     图片信息对象
+     * @param artwork     图片信息对象
      * @param contentType 响应头 Content-Type
      */
-    private void fillUgoiraFrameListIfNeeded(Picture picture, String contentType) {
+    private void fillUgoiraFrameListIfNeeded(Artwork artwork, String contentType) {
         // 与落盘时的后缀判定共用一套逻辑，Content-Type 缺失或非常规时按 URL 后缀兜底
-        if (!PictureUtils.isUgoiraResource(picture.getSrc(), contentType)) {
+        if (!ArtworkUtils.isUgoiraResource(artwork.getSourceUrl(), contentType)) {
             return;
         }
-        if (picture.getUgoiraFrameDtoList() != null && !picture.getUgoiraFrameDtoList().isEmpty()) {
+        if (artwork.getUgoiraFrameDtoList() != null && !artwork.getUgoiraFrameDtoList().isEmpty()) {
             return;
         }
 
         // 帧列表只能从 ugoira_meta 取到，缺失时补一次请求，否则无法还原播放速度
-        UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(picture.getPictureId());
+        UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(artwork.getSourceArtworkId());
         if (ugoiraMetaDto == null) {
-            log.error("动图帧信息获取失败，本次只能保留zip, pictureId={}", picture.getPictureId());
+            log.error("动图帧信息获取失败，本次只能保留zip, sourceArtworkId={}", artwork.getSourceArtworkId());
             return;
         }
-        picture.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
+        artwork.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
     }
 
     /**
@@ -358,7 +357,7 @@ public class PixivUtils {
      * @param url 资源链接
      * @return 图片资源，失败返回 null
      */
-    private PictureResourceDto openResource(String url) {
+    private ArtworkResourceDto openResource(String url) {
         URLConnection urlConnection = getUrlConnection(url);
         if (urlConnection == null) {
             return null;
@@ -369,7 +368,7 @@ public class PixivUtils {
             return null;
         }
 
-        return new PictureResourceDto(inputStream, urlConnection.getContentType());
+        return new ArtworkResourceDto(inputStream, urlConnection.getContentType());
     }
 
     /**
@@ -450,17 +449,17 @@ public class PixivUtils {
     /**
      * 获取高清图片链接
      * 将Pixiv的缩略图URL转换为原图URL
-     * 例如：https://i.pximg.net/c/250x250_80_a2/img-master/img/2022/07/06/00/13/07/99529275_p0_square1200.jpg
-     * 转换为：https://i.pximg.net/img-original/img/2022/07/06/00/13/07/99529275_p0.jpg
+     * 例如：<a href="https://i.pximg.net/c/250x250_80_a2/img-master/img/2022/07/06/00/13/07/99529275_p0_square1200.jpg"/>
+     * 转换为：<a href="https://i.pximg.net/img-original/img/2022/07/06/00/13/07/99529275_p0.jpg"/>
      *
-     * @param src 原始缩略图链接
+     * @param sourceUrl 原始缩略图链接
      * @return 高清原图链接
      */
-    public String getRealSrc(String src) {
-        src = src.replace("c/250x250_80_a2/", "").replace("_square1200", "");
+    public String getRealSourceUrl(String sourceUrl) {
+        sourceUrl = sourceUrl.replace("c/250x250_80_a2/", "").replace("_square1200", "");
         //https://i.pximg.net/img-master/img/2022/07/06/00/13/07/99529275_p0.jpg
-        src = src.replace("_custom1200", "").replace("custom-thumb", "img-original");
-        return src.replace("img-master", "img-original");
+        sourceUrl = sourceUrl.replace("_custom1200", "").replace("custom-thumb", "img-original");
+        return sourceUrl.replace("img-master", "img-original");
     }
 
     /**
@@ -468,11 +467,11 @@ public class PixivUtils {
      * 通过调用Pixiv的Ajax接口获取图片的详细信息，包括原图URL
      * 动图（illustType==2）没有静态原图，改取 ugoira_meta 中的 zip 地址
      *
-     * @param picture 图片对象，需要包含有效的pictureId
+     * @param artwork 图片对象，需要包含有效的sourceArtworkId
      * @return 是否成功获取到可下载的链接
      */
-    public boolean getPictureOriginalUrl(Picture picture) {
-        String url = "https://www.pixiv.net/ajax/illust/" + picture.getPictureId();
+    public boolean getArtworkOriginalUrl(Artwork artwork) {
+        String url = "https://www.pixiv.net/ajax/illust/" + artwork.getSourceArtworkId();
         try (InputStream inputStream = getInputStream(url)) {
             if (inputStream == null) {
                 log.error("通过链接获取数据失败");
@@ -488,22 +487,22 @@ public class PixivUtils {
             // 将 body 解析结果存储在 bodyObj 中，避免重复解析
             JSONObject bodyObj = parseJsonBody(result);
             if (bodyObj != null) {
-                picture.setTitle(bodyObj.getStr("title"));
+                artwork.setTitle(bodyObj.getStr("title"));
 
                 // illustType==2 是动图，静态原图地址不存在，改取 zip 资源地址
                 if (bodyObj.getInt("illustType") == 2) {
                     // 帧时长只在这里返回，顺手带走，下载后转 gif 时不用再查一次
-                    UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(picture.getPictureId());
+                    UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(artwork.getSourceArtworkId());
                     if (ugoiraMetaDto != null && StringUtils.hasText(ugoiraMetaDto.getOriginalSrc())) {
-                        picture.setSrc(ugoiraMetaDto.getOriginalSrc());
-                        picture.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
+                        artwork.setSourceUrl(ugoiraMetaDto.getOriginalSrc());
+                        artwork.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
                         return true;
                     }
-                    log.error("动图资源获取失败，pictureId={}", picture.getPictureId());
+                    log.error("动图资源获取失败，sourceArtworkId={}", artwork.getSourceArtworkId());
                     return false;
                 }
 
-                picture.setSrc(JSONUtil.parseObj(bodyObj.get("urls")).getStr("original"));
+                artwork.setSourceUrl(JSONUtil.parseObj(bodyObj.get("urls")).getStr("original"));
                 return true;
             }
 
@@ -517,21 +516,21 @@ public class PixivUtils {
      * 获取动图元数据
      * 除了 zip 地址，帧列表也只能从这个接口取到：zip 内没有帧时长，只靠帧图片无法还原播放速度
      *
-     * @param pictureId 作品ID
+     * @param sourceArtworkId 作品ID
      * @return 动图元数据，获取失败返回 null
      */
-    public UgoiraMetaDto getUgoiraMeta(Long pictureId) {
-        String url = "https://www.pixiv.net/ajax/illust/" + pictureId + "/ugoira_meta";
+    public UgoiraMetaDto getUgoiraMeta(Long sourceArtworkId) {
+        String url = "https://www.pixiv.net/ajax/illust/" + sourceArtworkId + "/ugoira_meta";
 
         try (InputStream inputStream = getInputStream(url)) {
             if (inputStream == null) {
-                log.error("获取动图数据失败, pictureId={}", pictureId);
+                log.error("获取动图数据失败, sourceArtworkId={}", sourceArtworkId);
                 return null;
             }
 
             String result = getUrlResult(inputStream);
             if (!StringUtils.hasText(result)) {
-                log.error("动图数据解析失败, pictureId={}", pictureId);
+                log.error("动图数据解析失败, sourceArtworkId={}", sourceArtworkId);
                 return null;
             }
 
@@ -542,7 +541,7 @@ public class PixivUtils {
 
             return new UgoiraMetaDto(bodyObj.getStr("originalSrc"), parseUgoiraFrames(bodyObj));
         } catch (Exception e) {
-            log.error("获取动图资源出现异常, pictureId=" + pictureId, e);
+            log.error("获取动图资源出现异常, sourceArtworkId=" + sourceArtworkId, e);
             return null;
         }
     }
@@ -576,15 +575,15 @@ public class PixivUtils {
 
     /**
      * 根据图片ID获取图片的完整下载信息
-     * 包括userId、userName、title、pageCount、src等
-     * 如果是图片组，只返回首张图片的信息，但pageCount会大于1
+     * 包括artistId、artistName、title、totalPageCount、src等
+     * 如果是图片组，只返回首张图片的信息，但totalPageCount会大于1
      *
-     * @param pictureId 图片的Pixiv作品ID
-     * @return 包含完整信息的Picture对象，获取失败返回null
+     * @param sourceArtworkId 图片的Pixiv作品ID
+     * @return 包含完整信息的Artwork对象，获取失败返回null
      */
-    public Picture getPictureInfo(Long pictureId) {
+    public Artwork getArtworkInfo(Long sourceArtworkId) {
         //https://www.pixiv.net/ajax/illust/110090680?lang=zh&version=b461aaba721300d63f4506a979bf1c3e6c11df13 可以获取到所有的数据
-        String url = "https://www.pixiv.net/ajax/illust/" + pictureId;
+        String url = "https://www.pixiv.net/ajax/illust/" + sourceArtworkId;
 
         try (InputStream inputStream = getInputStream(url)) {
             if (inputStream == null) {
@@ -603,26 +602,27 @@ public class PixivUtils {
                 return null;
             }
 
-            Picture picture = new Picture();
-            picture.setPictureId(pictureId);
-            picture.setUserId(bodyObj.getLong("userId"));
-            picture.setUserName(bodyObj.getStr("userName"));
-            picture.setTitle(bodyObj.getStr("title"));
-            picture.setPageCount(bodyObj.getInt("pageCount"));
-            picture.setSrc(JSONUtil.parseObj(bodyObj.get("urls")).getStr("original"));
-            picture.setType(SourceConstant.PIXIV_SOURCE);
+            Artwork artwork = new Artwork();
+            artwork.setSourceArtworkId(sourceArtworkId);
+            artwork.setArtistSourceId(bodyObj.getLong("userId"));
+            artwork.setArtistName(bodyObj.getStr("userName"));
+            artwork.setTitle(bodyObj.getStr("title"));
+            artwork.setTotalPageCount(bodyObj.getInt("pageCount"));
+            artwork.setPageNo(1);
+            artwork.setSourceUrl(JSONUtil.parseObj(bodyObj.get("urls")).getStr("original"));
+            artwork.setSource(SourceConstant.PIXIV_SOURCE);
 
             // 动图没有可下载的静态原图，直接把地址换成 zip 资源，避免首次下载必然失败
             if (bodyObj.getInt("illustType") == 2) {
                 // 帧时长只在这里返回，顺手带走，下载后转 gif 时不用再查一次
-                UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(pictureId);
+                UgoiraMetaDto ugoiraMetaDto = getUgoiraMeta(sourceArtworkId);
                 if (ugoiraMetaDto != null && StringUtils.hasText(ugoiraMetaDto.getOriginalSrc())) {
-                    picture.setSrc(ugoiraMetaDto.getOriginalSrc());
-                    picture.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
+                    artwork.setSourceUrl(ugoiraMetaDto.getOriginalSrc());
+                    artwork.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
                 }
             }
 
-            return picture;
+            return artwork;
         } catch (Exception e) {
             log.error("通过连接获取图片所需数据出现异常", e);
             return null;

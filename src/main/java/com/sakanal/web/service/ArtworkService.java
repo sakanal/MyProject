@@ -1,7 +1,7 @@
 package com.sakanal.web.service;
 
 import com.baomidou.mybatisplus.extension.service.IService;
-import com.sakanal.web.entity.Picture;
+import com.sakanal.web.entity.Artwork;
 
 /**
  * <p>
@@ -11,6 +11,6 @@ import com.sakanal.web.entity.Picture;
  * @author sakanal
  * @since 2023-01-13
  */
-public interface PictureService extends IService<Picture> {
+public interface ArtworkService extends IService<Artwork> {
 
 }

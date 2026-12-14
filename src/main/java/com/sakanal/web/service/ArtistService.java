@@ -1,7 +1,7 @@
 package com.sakanal.web.service;
 
 import com.baomidou.mybatisplus.extension.service.IService;
-import com.sakanal.web.entity.User;
+import com.sakanal.web.entity.Artist;
 
 /**
  * <p>
@@ -11,6 +11,6 @@ import com.sakanal.web.entity.User;
  * @author sakanal
  * @since 2023-01-13
  */
-public interface UserService extends IService<User> {
+public interface ArtistService extends IService<Artist> {
 
 }

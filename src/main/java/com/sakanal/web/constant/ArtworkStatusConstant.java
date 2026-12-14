@@ -3,7 +3,7 @@ package com.sakanal.web.constant;
 /**
  * @author sakanal
  */
-public class PictureStatusConstant {
+public class ArtworkStatusConstant {
     /**
      * 初始状态
      */
