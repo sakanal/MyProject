@@ -8,6 +8,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sakanal.web.constant.PictureStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
 import com.sakanal.web.dto.PictureResourceDto;
+import com.sakanal.web.dto.UgoiraMetaDto;
 import com.sakanal.web.entity.Picture;
 import com.sakanal.web.entity.User;
 import com.sakanal.web.service.PictureService;
@@ -654,12 +655,26 @@ public class PixivServiceImpl implements PixivService {
             }
 
             String url = (String) pictureJson.get("url");
-            if (StringUtils.hasText(url)) {
-                String src = pixivUtils.getRealSrc(url);
-                picture.setSrc(src);
-            } else {
+            if (!StringUtils.hasText(url)) {
                 log.error("图片ID {} 的url为空", picture.getPictureId());
                 continue;
+            }
+
+            Integer illustType = pictureJson.getInt("illustType");
+            boolean isUgoiraIllust = illustType != null && illustType == 2;
+            // 动图没有静态原图，缩略图换出的 img-original 地址必然 404，直接改取 ugoira zip 地址与帧列表，省掉一次注定失败的下载请求
+            if (isUgoiraIllust) {
+                UgoiraMetaDto ugoiraMetaDto = pixivUtils.getUgoiraMeta(picture.getPictureId());
+                if (ugoiraMetaDto == null || !StringUtils.hasText(ugoiraMetaDto.getOriginalSrc())) {
+                    // 动图接口失败时退回缩略图换出的地址，交给下载阶段的原始链接兜底再试，避免本条作品直接丢弃
+                    log.error("动图资源获取失败，转入下载兜底, pictureId={}", picture.getPictureId());
+                    picture.setSrc(pixivUtils.getRealSrc(url));
+                } else {
+                    picture.setSrc(ugoiraMetaDto.getOriginalSrc());
+                    picture.setUgoiraFrameDtoList(ugoiraMetaDto.getFrameList());
+                }
+            } else {
+                picture.setSrc(pixivUtils.getRealSrc(url));
             }
 
             // 图片组按每页真实地址展开为独立 Picture，pageCount 以接口数据为准
