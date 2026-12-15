@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.sakanal.web.dto.UgoiraFrameDto;
+import com.sakanal.web.util.FileNameUtils;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -92,27 +93,15 @@ public class Artwork implements Serializable {
 
     /**
      * 设置画师名，自动过滤文件名中的非法字符
-     * 将以下字符替换为安全字符：
+     * 清洗规则统一由 FileNameUtils 维护：
      * - / \ : * ? " < > | 替换为 ·
      * - 空格替换为 _
+     * - 控制字符、零宽字符、Windows 保留名等一并处理
      *
      * @param artistName 原始画师名
      */
     public void setArtistName(String artistName) {
-        if (artistName != null) {
-            this.artistName = artistName.replace("/", "·")
-                    .replace("\\", "·")
-                    .replace(":", "·")
-                    .replace("*", "·")
-                    .replace("?", "·")
-                    .replace("\"", "·")
-                    .replace("<", "·")
-                    .replace(">", "·")
-                    .replace("|", "·")
-                    .replace(" ", "_");
-        } else {
-            this.artistName = null;
-        }
+        this.artistName = FileNameUtils.sanitize(artistName);
     }
 
     /**
@@ -122,20 +111,7 @@ public class Artwork implements Serializable {
      * @param title 原始标题
      */
     public void setTitle(String title) {
-        if (title != null) {
-            this.title = title.replace("/", "·")
-                    .replace("\\", "·")
-                    .replace(":", "·")
-                    .replace("*", "·")
-                    .replace("?", "·")
-                    .replace("\"", "·")
-                    .replace("<", "·")
-                    .replace(">", "·")
-                    .replace("|", "·")
-                    .replace(" ", "_");
-        } else {
-            this.title = null;
-        }
+        this.title = FileNameUtils.sanitize(title);
     }
 
 

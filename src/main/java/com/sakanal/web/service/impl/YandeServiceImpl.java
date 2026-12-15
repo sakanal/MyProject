@@ -3,13 +3,14 @@ package com.sakanal.web.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.sakanal.web.constant.ArtworkStatusConstant;
 import com.sakanal.web.constant.SourceConstant;
-import com.sakanal.web.entity.Artwork;
 import com.sakanal.web.entity.Artist;
-import com.sakanal.web.service.ArtworkService;
+import com.sakanal.web.entity.Artwork;
 import com.sakanal.web.service.ArtistService;
+import com.sakanal.web.service.ArtworkService;
 import com.sakanal.web.service.YandeService;
-import com.sakanal.web.util.MySslUtils;
 import com.sakanal.web.util.ArtworkUtils;
+import com.sakanal.web.util.FileNameUtils;
+import com.sakanal.web.util.MySslUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
@@ -17,18 +18,23 @@ import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import javax.annotation.Resource;
 import javax.net.ssl.SSLHandshakeException;
 import java.io.File;
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
-import java.util.*;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.Collections;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -43,48 +49,106 @@ import static com.sakanal.web.constant.SourceConstant.YANDE_URL;
  * 2. 批量更新已关注标签的图片
  * 3. 重试下载失败的图片
  * 4. 并发下载所有页面的图片
- * 
+ *
  * @author sakanal
  */
 @Slf4j
 @Service
 public class YandeServiceImpl implements YandeService {
+    /**
+     * 匹配纯数字页码，用于防御分页结构变化导致的解析异常
+     */
+    private static final Pattern PAGE_NUMBER_PATTERN = Pattern.compile("\\d+");
     @Value("${system.baseDownloadDir}")
     private String baseDownloadDir;
-
     @Resource
     private ArtistService artistService;
     @Resource
     private ArtworkService artworkService;
-
     @Resource
     private ThreadPoolExecutor executor;
 
     /**
+     * 从分页容器中解析最大页码
+     * 不依赖固定下标：只收集纯数字文本并取最大值；分页缺失或文本非数字时返回0，不抛异常
+     */
+    static int parseTotalPages(Document pageDocument) {
+        if (pageDocument == null) {
+            return 0;
+        }
+        Elements pagination = pageDocument.getElementsByClass("pagination");
+        if (pagination.isEmpty()) {
+            log.warn("未找到分页容器，无法解析总页数");
+            return 0;
+        }
+        int maxPage = 0;
+        for (Element link : pagination.get(0).getElementsByTag("a")) {
+            String text = link.text() == null ? "" : link.text().trim();
+            if (!PAGE_NUMBER_PATTERN.matcher(text).matches()) {
+                continue;
+            }
+            try {
+                int page = Integer.parseInt(text);
+                if (page > maxPage) {
+                    maxPage = page;
+                }
+            } catch (NumberFormatException e) {
+                log.warn("页码解析失败，忽略该页码：{}", text);
+            }
+        }
+        if (maxPage <= 0) {
+            log.warn("分页信息中没有有效的数字页码");
+            return 0;
+        }
+        log.info("总页数为:{}", maxPage);
+        return maxPage;
+    }
+
+    /**
      * 下载指定标签的所有图片
      * 功能流程：
-     * 1. 初始化SSL设置
-     * 2. 获取总页数
-     * 3. 创建下载目录
-     * 4. 并发下载所有页面的图片
+     * 1. 规范化标签名：artist 表保留原始标签，目录与 artwork 统一使用清洗后的名称
+     * 2. 先确保 artist 记录存在，网络失败也不会丢失关注对象
+     * 3. 初始化 SSL 设置
+     * 4. 获取总页数
+     * 5. 创建并校验下载目录，补下历史失败作品
+     * 6. 并发下载所有页面的图片
      *
-     * @param tags 搜索标签，最终会作为画师名使用
+     * @param tags 搜索标签（原始 tag），最终会作为画师名使用
      */
     @Override
     public void download(String tags) {
-        String baseUrl = YANDE_URL + "post?tags=" + tags;
-        // 初始化 SSL 设置
+        if (!StringUtils.hasText(tags)) {
+            log.error("标签为空，无法下载");
+            return;
+        }
+        // artist 表按原始 tag 查找/保存，不做 trim，避免与历史原始名不一致
+        String artistName = FileNameUtils.sanitize(tags);
+
+        // 网络异常时也不能丢失关注对象，先保证 artist 表中有记录（artist 表存原始 tag）
+        createArtistIfNotExists(tags);
+
+        // 初始化 SSL 设置（幂等，仅首次真正初始化）
         if (!initSsl()) {
+            log.error("标签[{}]SSL初始化失败，本次跳过", tags);
             return;
         }
 
+        String baseUrl = YANDE_URL + "post?tags=" + encodeTag(tags);
         Document pageDocument = getDocument(baseUrl, "获取总页数");
         if (pageDocument == null) {
+            log.error("标签[{}]获取总页数失败，本次跳过，artist记录已保留，后续可通过/upload自动重试", tags);
             return;
         }
-        String tempDownloadDir = baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + tags + "\\";
-        int pages = getPages(pageDocument, tags, tempDownloadDir);
-        if (pages == 0) {
+        String tempDownloadDir = buildDownloadDir(artistName);
+        int pages = getPages(pageDocument, tags, artistName, tempDownloadDir);
+        if (pages <= 0) {
+            log.error("标签[{}]未获取到有效页数或目录创建失败，本次跳过", tags);
+            return;
+        }
+        // 下载入口再次确认目录可用，避免目录在解析后被删除导致整批静默失败
+        if (!ensureDownloadDir(tempDownloadDir)) {
+            log.error("标签[{}]下载目录不可用，本次跳过：{}", tags, tempDownloadDir);
             return;
         }
 
@@ -95,13 +159,49 @@ public class YandeServiceImpl implements YandeService {
     }
 
     /**
+     * 构建标签对应的下载目录，目录名统一使用清洗后的标签名
+     */
+    private String buildDownloadDir(String artistName) {
+        return baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + artistName + "\\";
+    }
+
+    /**
+     * 对查询标签做 URL 编码，避免空格、/、#、& 等字符破坏查询参数
+     */
+    private String encodeTag(String tag) {
+        try {
+            return URLEncoder.encode(tag, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8编码不可用", e);
+        }
+    }
+
+    /**
+     * 确保目录存在且可写
+     *
+     * @return true-目录已存在且可写
+     */
+    private boolean ensureDownloadDir(String downloadDir) {
+        File file = new File(downloadDir);
+        if (!file.isDirectory() && !file.mkdirs() && !file.isDirectory()) {
+            log.error("创建文件夹失败，请检查路径是否正确：{}", downloadDir);
+            return false;
+        }
+        if (!file.canWrite()) {
+            log.error("下载目录不可写，请检查权限：{}", downloadDir);
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * 并发下载所有页面的图片
      * 使用CompletableFuture实现异步并发下载
      *
-     * @param baseUrl          基础URL
-     * @param tags             搜索标签
-     * @param tempDownloadDir  临时下载目录路径
-     * @param pages            总页数
+     * @param baseUrl         基础URL
+     * @param tags            搜索标签
+     * @param tempDownloadDir 临时下载目录路径
+     * @param pages           总页数
      */
     private void downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
         List<CompletableFuture<Void>> pageFutures = new ArrayList<>();
@@ -121,11 +221,11 @@ public class YandeServiceImpl implements YandeService {
      * 处理单个页面的图片下载
      * 异步获取页面图片列表，然后下载该页面的所有图片
      *
-     * @param baseUrl             基础URL
-     * @param tags                搜索标签
-     * @param tempDownloadDir     临时下载目录路径
-     * @param currentPage         当前页码
-     * @param allUpdatedArtworks  所有更新的图片列表（线程安全）
+     * @param baseUrl            基础URL
+     * @param tags               搜索标签
+     * @param tempDownloadDir    临时下载目录路径
+     * @param currentPage        当前页码
+     * @param allUpdatedArtworks 所有更新的图片列表（线程安全）
      * @return CompletableFuture对象
      */
     private CompletableFuture<Void> processSinglePage(
@@ -232,7 +332,8 @@ public class YandeServiceImpl implements YandeService {
 
             for (Artwork artwork : artworkList) {
                 CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                    String tempDownloadDir = this.baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + artwork.getArtistName() + "\\";
+                    String dirName = FileNameUtils.sanitize(artwork.getArtistName());
+                    String tempDownloadDir = buildDownloadDir(dirName);
                     // 如果src是页面数据会去获取实际的图片数据，如果src是图片数据则直接进行下载
                     if (download(artwork, tempDownloadDir)) {
                         log.info("第{}张图片完成下载", count.getAndIncrement());
@@ -265,90 +366,99 @@ public class YandeServiceImpl implements YandeService {
     }
 
     /**
-     * 获取总页数
+     * 获取总页数并准备下载目录
      * 同时处理以下逻辑：
-     * 1. 创建下载目录（如果不存在）
-     * 2. 如果目录已存在，从数据库中获取下载失败的图片进行补充下载
+     * 1. 解析总页数（带边界与格式保护，异常不向外冒出）
+     * 2. 创建并校验下载目录
+     * 3. 无论是否首次下载，都从数据库中补下该标签历史失败/未完成的图片
      *
      * @param pageDocument 页面数据
-     * @param tags         搜索标签，作为作者名保存
+     * @param rawTags      原始搜索标签，artist 表按原始名保存
+     * @param artistName   清洗后的名称，用于 artwork 查询与目录匹配
      * @param downloadDir  下载目录路径
-     * @return 总页数，如果创建文件夹失败返回0
+     * @return 总页数，解析失败或目录不可用时返回0
      */
-    private int getPages(Document pageDocument, String tags, String downloadDir) {
-        int total = 0;
-        Elements pagination = pageDocument.getElementsByClass("pagination");
-        if (!pagination.isEmpty()) {
-            Elements a = pagination.get(0).getElementsByTag("a");
-            total = Integer.parseInt(a.get(a.size() - 1 - 1).text());
-            log.info("总页数为:{}", total);
+    private int getPages(Document pageDocument, String rawTags, String artistName, String downloadDir) {
+        int total = parseTotalPages(pageDocument);
+        if (total <= 0) {
+            log.error("标签[{}]总页数解析失败，停止本次下载", rawTags);
+            return 0;
         }
-        File file = new File(downloadDir);
-        if (!file.exists()) {
-            if (!file.mkdirs()) {
-                log.info("创建文件夹失败，请检查路径是否正确");
-                total = 0;
-            } else {
-                createArtistIfNotExists(tags);
-            }
-        } else {
-            //文件夹存在，过去曾经下载过该tags
-            //从数据库中获取到下载失败/默认状态的图片进行再次下载
-            LambdaQueryWrapper<Artwork> lambdaQueryWrapper = new LambdaQueryWrapper<Artwork>()
-                    .eq(Artwork::getSource, YANDE_SOURCE)
-                    .eq(Artwork::getArtistName, tags)
-                    .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
-                            .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS));
-            List<Artwork> artworkList = artworkService.list(lambdaQueryWrapper);
-            if (!artworkList.isEmpty()) {
-                log.info("重新下载失败的图片");
-                List<CompletableFuture<Void>> futures = new ArrayList<>();
-                List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
-
-                for (Artwork artwork : artworkList) {
-                    CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                        log.info("补充下载：{}开始下载", artwork.getSourceArtworkId());
-                        if (download(artwork, downloadDir)) {
-                            log.info("补充下载：{}下载成功", artwork.getSourceArtworkId());
-                            artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
-                            updatedArtworks.add(artwork);
-                        } else {
-                            log.info("补充下载：{}下载失败，等待后续下载", artwork.getSourceArtworkId());
-                        }
-                    }, executor);
-                    futures.add(future);
-                }
-
-                CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-
-                if (!updatedArtworks.isEmpty()) {
-                    artworkService.updateBatchById(updatedArtworks);
-                }
-            }
+        if (!ensureDownloadDir(downloadDir)) {
+            log.error("标签[{}]创建下载目录失败：{}", rawTags, downloadDir);
+            return 0;
         }
-
+        createArtistIfNotExists(rawTags);
+        // 首次下载与目录已存在两种情况都要补下历史失败记录，避免新目录永远无法自愈
+        redownloadFailedArtworks(artistName, downloadDir);
         return total;
+    }
+
+    /**
+     * 补下数据库中该标签历史失败/未完成的作品
+     * 首次下载（目录原本不存在）与目录已存在时都会执行
+     */
+    private void redownloadFailedArtworks(String artistName, String downloadDir) {
+        List<Artwork> artworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
+                .eq(Artwork::getSource, YANDE_SOURCE)
+                .eq(Artwork::getArtistName, artistName)
+                .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
+                        .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS)));
+        if (artworkList.isEmpty()) {
+            return;
+        }
+        log.info("标签[{}]存在{}张历史未完成/失败图片，开始补充下载", artistName, artworkList.size());
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
+
+        for (Artwork artwork : artworkList) {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                log.info("补充下载：{}开始下载", artwork.getSourceArtworkId());
+                if (download(artwork, downloadDir)) {
+                    log.info("补充下载：{}下载成功", artwork.getSourceArtworkId());
+                    artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
+                    updatedArtworks.add(artwork);
+                } else {
+                    log.info("补充下载：{}下载失败，等待后续下载", artwork.getSourceArtworkId());
+                }
+            }, executor);
+            futures.add(future);
+        }
+
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+
+        if (!updatedArtworks.isEmpty()) {
+            artworkService.updateBatchById(updatedArtworks);
+        }
     }
 
     /**
      * 获取当前页的所有图片数据
      * 解析页面DOM，提取图片信息并保存到数据库
-     * 
+     *
      * @param document 页面DOM数据
-     * @param tags     搜索标签/作者名
+     * @param rawTags  搜索标签/作者名
      * @return 数据库没有下载记录的图片数据列表，如果没有新图片返回null
      */
-    private List<Artwork> initArtworkList(Document document, String tags) {
-        Elements li = Objects.requireNonNull(document.getElementById("post-list-posts")).getElementsByTag("li");
+    private List<Artwork> initArtworkList(Document document, String rawTags) {
+        Element postList = document.getElementById("post-list-posts");
+        if (postList == null) {
+            log.error("未找到作品列表容器 #post-list-posts，请检查网站结构是否变化");
+            return null;
+        }
+        Elements li = postList.getElementsByTag("li");
         log.info("当前页面有{}张图片", li.size());
+        // artist 表存原始标签名，这里按原始标签查询
         Artist artist = artistService.getOne(new LambdaQueryWrapper<Artist>()
-                .eq(Artist::getArtistName, tags)
+                .eq(Artist::getArtistName, rawTags)
                 .eq(Artist::getSource, YANDE_SOURCE)
                 .last("limit 1"));
         if (artist == null) {
-            log.error("未找到用户: {}", tags);
+            log.error("未找到用户: {}", rawTags);
             return null;
         }
+        // artwork 表存清洗后的名称，去重查询必须使用同一名称
+        String artistName = FileNameUtils.sanitize(rawTags);
         Long id = artist.getId();
         List<Artwork> artworkList = new ArrayList<>();
         for (Element element : li) {
@@ -361,7 +471,7 @@ public class YandeServiceImpl implements YandeService {
             artwork.setArtistSourceId(id);
             artwork.setSourceUrl(SourceConstant.YANDE_URL + href);
             artwork.setSourceArtworkId(Long.valueOf(sourceArtworkId));
-            artwork.setArtistName(tags);
+            artwork.setArtistName(rawTags);
             artwork.setPageNo(1);
             artwork.setTotalPageCount(1);
             artwork.setStatus(ArtworkStatusConstant.DEFAULT_STATUS);
@@ -375,7 +485,7 @@ public class YandeServiceImpl implements YandeService {
         }
 
         List<Artwork> dataSourceArtworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
-                .eq(Artwork::getArtistName, tags)
+                .eq(Artwork::getArtistName, artistName)
                 .eq(Artwork::getSource, YANDE_SOURCE)
                 .in(Artwork::getSourceArtworkId, artworkList.stream().map(Artwork::getSourceArtworkId).collect(Collectors.toList())));
 
@@ -420,7 +530,7 @@ public class YandeServiceImpl implements YandeService {
      *
      * @param artwork 图片数据，使用src属性进行判断
      * @return true-是图片详细页面的URL，需要进一步解析
-     *         false-是直接的图片网络地址，可以直接下载
+     * false-是直接的图片网络地址，可以直接下载
      */
     private boolean isArtworkInfoUrl(Artwork artwork) {
         //https://files.yande.re/image/f9fcee6e7b8dd0cbf2d291d8b485d0a2/yande.re%201021573%20bondage%20breasts%20censored%20cum%20dress%20extreme_content%20garter%20iijima_masashi%20nipples%20no_bra%20nopan%20pussy%20pussy_juice%20skirt_lift%20tentacles%20wet%20wings.png

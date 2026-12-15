@@ -9,6 +9,7 @@ import org.openqa.selenium.edge.EdgeDriver;
 import org.openqa.selenium.edge.EdgeOptions;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.util.StringUtils;
 
 import javax.annotation.Resource;
 
@@ -47,7 +48,10 @@ public class SeleniumUtils {
     public WebDriver getWebDriver() {
         System.setProperty(driverName, driverDir);
         EdgeOptions edgeOptions = new EdgeOptions();
-        edgeOptions.addArguments("–proxy-server=" + myWebConfig.getProxyHost() + ":" + myWebConfig.getProxyPort());
+        if (myWebConfig.isOpenProxy() && StringUtils.hasText(myWebConfig.getProxyHost())
+                && StringUtils.hasText(myWebConfig.getProxyPort())) {
+            edgeOptions.addArguments("--proxy-server=" + myWebConfig.getProxyHost() + ":" + myWebConfig.getProxyPort());
+        }
         edgeOptions.addArguments("--remote-allow-origins=*");
         return new EdgeDriver(edgeOptions);
     }

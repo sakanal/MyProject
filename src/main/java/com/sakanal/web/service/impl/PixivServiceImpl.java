@@ -235,30 +235,38 @@ public class PixivServiceImpl implements PixivService {
             return;
         }
 
-        // 3. 获取作品详细信息
-        List<Artwork> detailedArtworkList = getDetailedArtworkInfo(newArtworkList);
-        if (detailedArtworkList.isEmpty()) {
-            log.info("获取最新数据为空");
-            return;
-        }
-
-        // 4. 筛选已关注画师的作品
-        List<Artwork> followedArtistArtworkList = filterFollowedArtistArtworks(detailedArtworkList);
-        if (followedArtistArtworkList.isEmpty()) {
-            log.info("被标记的画师更新已经完成下载");
-            return;
-        }
-
-        // 5. 处理图片组数据
-        List<Artwork> finalArtworkList = processArtworkGroups(followedArtistArtworkList);
-        if (finalArtworkList.isEmpty()) {
-            log.info("处理图片组后没有需要下载的作品");
-            return;
-        }
-
-        // 6. 保存并下载作品
-        saveAndDownloadArtworks(finalArtworkList);
-        log.info("下载更新完成");
+        // 3-6. 详情抓取、过滤、展开、保存下载全部用异步链串起来，不在线程池线程内阻塞等待池内任务
+        CompletableFuture<Void> chain = getDetailedArtworkInfoAsync(newArtworkList)
+                .thenApply(detailedArtworkList -> {
+                    if (detailedArtworkList.isEmpty()) {
+                        log.info("获取最新数据为空");
+                        return Collections.<Artwork>emptyList();
+                    }
+                    return detailedArtworkList;
+                })
+                .thenApply(this::filterFollowedArtistArtworks)
+                .thenApply(followedArtistArtworkList -> {
+                    if (followedArtistArtworkList.isEmpty()) {
+                        log.info("被标记的画师更新已经完成下载");
+                        return Collections.<Artwork>emptyList();
+                    }
+                    return followedArtistArtworkList;
+                })
+                .thenApply(this::processArtworkGroups)
+                .thenCompose(finalArtworkList -> {
+                    if (finalArtworkList.isEmpty()) {
+                        log.info("处理图片组后没有需要下载的作品");
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return saveAndDownloadArtworksAsync(finalArtworkList);
+                })
+                .whenComplete((v, ex) -> {
+                    if (ex != null) {
+                        log.error("下载更新异常", ex);
+                    }
+                });
+        // 仅在调用方（定时任务/Controller 等非池线程）边界处等待，池内不出现阻塞 join
+        chain.join();
     }
 
     /**
@@ -362,21 +370,24 @@ public class PixivServiceImpl implements PixivService {
     }
 
     /**
-     * 获取作品详细信息
+     * 异步获取作品详细信息
+     * 提交全部详情任务后返回聚合 Future，不在提交线程内逐个 join；
+     * 聚合结果在全部任务完成后由回调收集，避免池内阻塞等待导致线程池自锁
      *
      * @param artworkList 作品列表
-     * @return 包含详细信息的作品列表
+     * @return 包含详细信息的作品列表 Future
      */
-    private List<Artwork> getDetailedArtworkInfo(List<Artwork> artworkList) {
+    private CompletableFuture<List<Artwork>> getDetailedArtworkInfoAsync(List<Artwork> artworkList) {
         // 用受控线程池并发取详情，避免 parallelStream 占用 commonPool 后与下载任务互相挤占
         List<CompletableFuture<Artwork>> detailFutureList = artworkList.stream()
                 .map(artwork -> CompletableFuture.supplyAsync(() -> pixivUtils.getArtworkInfo(artwork.getSourceArtworkId()), executor))
                 .collect(Collectors.toList());
 
-        return detailFutureList.stream()
-                .map(CompletableFuture::join)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toList());
+        return CompletableFuture.allOf(detailFutureList.toArray(new CompletableFuture[0]))
+                .thenApply(v -> detailFutureList.stream()
+                        .map(CompletableFuture::join)
+                        .filter(Objects::nonNull)
+                        .collect(Collectors.toList()));
     }
 
     /**
@@ -425,13 +436,16 @@ public class PixivServiceImpl implements PixivService {
     }
 
     /**
-     * 保存并下载作品
+     * 保存并异步下载作品
+     * 保存为同步数据库操作，下载阶段返回 Future 由调用链组合，不在池内等待
      *
      * @param artworkList 作品列表
+     * @return 全部下载完成并回写数据库的 Future
      */
-    private void saveAndDownloadArtworks(List<Artwork> artworkList) {
-        artworkService.saveBatch(artworkList);
-        downloadArtwork(artworkList);
+    private CompletableFuture<Void> saveAndDownloadArtworksAsync(List<Artwork> artworkList) {
+        boolean saved = artworkService.saveBatch(artworkList);
+        log.info("图片数据持久化：{}", saved ? "成功" : "失败");
+        return downloadArtworksAsync(artworkList, false);
     }
 
     /**
@@ -494,40 +508,24 @@ public class PixivServiceImpl implements PixivService {
      */
     private boolean updateArtistAndRelatedData(Long artistId, Artist artist, String newArtistName) {
         try {
-            // 更新画师信息
-            CompletableFuture<Boolean> artistUpdateFuture = CompletableFuture.supplyAsync(() -> {
-                artist.setArtistName(newArtistName);
-                boolean result = artistService.updateById(artist);
-                log.info("画师信息更新结果：{}，画师ID：{}, 新画师名：{}", result ? "成功" : "失败", artistId, newArtistName);
-                return result;
-            }, executor);
+            // 两处都是轻量数据库操作，直接同步执行，不再提交到下载线程池后阻塞等待，避免占用/嵌套等待池内线程
+            artist.setArtistName(newArtistName);
+            boolean artistUpdateResult = artistService.updateById(artist);
+            log.info("画师信息更新结果：{}，画师ID：{}, 新画师名：{}", artistUpdateResult ? "成功" : "失败", artistId, newArtistName);
 
-            // 更新作品信息
-            CompletableFuture<Boolean> artworkUpdateFuture = CompletableFuture.supplyAsync(() -> {
-                LambdaQueryWrapper<Artwork> queryWrapper = new LambdaQueryWrapper<Artwork>()
-                        .eq(Artwork::getArtistSourceId, artistId)
-                        .eq(Artwork::getSource, SourceConstant.PIXIV_SOURCE);
-                List<Artwork> artworkList = artworkService.list(queryWrapper);
-                if (artworkList.isEmpty()) {
-                    log.info("没有需要更新的作品信息，画师ID：{}", artistId);
-                    return true;
-                }
-
+            LambdaQueryWrapper<Artwork> queryWrapper = new LambdaQueryWrapper<Artwork>()
+                    .eq(Artwork::getArtistSourceId, artistId)
+                    .eq(Artwork::getSource, SourceConstant.PIXIV_SOURCE);
+            List<Artwork> artworkList = artworkService.list(queryWrapper);
+            boolean artworkUpdateResult = true;
+            if (artworkList.isEmpty()) {
+                log.info("没有需要更新的作品信息，画师ID：{}", artistId);
+            } else {
                 artworkList.forEach(artwork -> artwork.setArtistName(newArtistName));
-                boolean result = artworkService.updateBatchById(artworkList);
-                log.info("作品信息更新结果：{}，画师ID：{}, 更新数量：{}", result ? "成功" : "失败", artistId, artworkList.size());
-                return result;
-            }, executor);
-
-            // 等待所有异步任务完成
-            CompletableFuture.allOf(artistUpdateFuture, artworkUpdateFuture).join();
-
-            // 检查所有任务的执行结果
-            boolean artistUpdateResult = artistUpdateFuture.get();
-            boolean artworkUpdateResult = artworkUpdateFuture.get();
-
+                artworkUpdateResult = artworkService.updateBatchById(artworkList);
+                log.info("作品信息更新结果：{}，画师ID：{}, 更新数量：{}", artworkUpdateResult ? "成功" : "失败", artistId, artworkList.size());
+            }
             return artistUpdateResult && artworkUpdateResult;
-
         } catch (Exception e) {
             log.error("更新画师和相关数据失败，画师ID：{}, 新画师名：{}", artistId, newArtistName, e);
             return false;
@@ -699,15 +697,17 @@ public class PixivServiceImpl implements PixivService {
      * 正式下载图片（带用户模式选项）
      * 使用线程池并发下载图片，会对下载时间进行统计
      * 下载结果仅回写 artwork.status（0-未完成 1-成功 2-失败），重试由状态驱动
+     * 仅提交任务并返回聚合 Future，不在方法内阻塞等待，避免调用链在池内自锁
      *
      * @param artworkList 图片列表，包含artistSourceId/artistName/sourceArtworkId/pageNo/totalPageCount/source/status
      * @param useUserMode 是否使用用户模式下载
      *                    true-作品保存到 user 目录（用于用户首次下载大量作品时）
      *                    false-作品保存到 temp 目录（用于日常更新下载）
+     * @return 全部下载任务完成并批量回写数据库后的 Future
      */
-    private void downloadArtwork(List<Artwork> artworkList, boolean useUserMode) {
+    private CompletableFuture<Void> downloadArtworksAsync(List<Artwork> artworkList, boolean useUserMode) {
         if (artworkList.isEmpty()) {
-            return;
+            return CompletableFuture.completedFuture(null);
         }
 
         log.info("开始下载，共{}张图片", artworkList.size());
@@ -747,17 +747,27 @@ public class PixivServiceImpl implements PixivService {
             futures.add(future);
         }
 
-        // 等待所有下载任务完成
-        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenRun(() -> {
+                    // 批量更新数据库，减少数据库操作次数
+                    if (!updatedArtworks.isEmpty()) {
+                        artworkService.updateBatchById(updatedArtworks);
+                    }
+                    long endTime = System.currentTimeMillis();
+                    log.info("总需要下载{}份图片", totalCount);
+                    log.info("下载完成，耗时：{}秒", (endTime - startTime) / 1000);
+                });
+    }
 
-        // 批量更新数据库，减少数据库操作次数
-        if (!updatedArtworks.isEmpty()) {
-            artworkService.updateBatchById(updatedArtworks);
-        }
-
-        long endTime = System.currentTimeMillis();
-        log.info("总需要下载{}份图片", totalCount);
-        log.info("下载完成，耗时：{}秒", (endTime - startTime) / 1000);
+    /**
+     * 正式下载图片并等待完成
+     * 仅在非线程池线程（定时任务/Controller 入口）调用，禁止在 executor 线程内调用
+     *
+     * @param artworkList 图片列表
+     * @param useUserMode 是否使用用户模式下载
+     */
+    private void downloadArtwork(List<Artwork> artworkList, boolean useUserMode) {
+        downloadArtworksAsync(artworkList, useUserMode).join();
     }
 
     /**

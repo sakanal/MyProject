@@ -142,7 +142,9 @@ public class ArtworkUtils {
         String sourceUrl = artwork.getSourceUrl();
         // 以响应头类型为准确定扩展名，避免 URL 后缀与实际内容不一致
         String suffix = getSuffix(sourceUrl, artworkResource.getContentType());
-        String baseFileName = artwork.getSourceArtworkId() + "_p" + artwork.getPageNo() + "_" + artwork.getTitle();
+        // 对历史记录中残留的未清洗标题做一次运行时清洗，保证老的失败记录重试时也能正常落盘
+        String title = FileNameUtils.sanitize(artwork.getTitle());
+        String baseFileName = artwork.getSourceArtworkId() + "_p" + artwork.getPageNo() + "_" + title;
         String fileName = downloadDir + baseFileName + "." + suffix;
         String targetDir;
         if (userFlag) {
