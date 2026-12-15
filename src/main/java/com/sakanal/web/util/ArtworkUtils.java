@@ -9,6 +9,7 @@ import org.springframework.util.StringUtils;
 
 import java.io.*;
 import java.net.URL;
+import java.net.URLConnection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,11 @@ public class ArtworkUtils {
      */
     private static final String ZIP_SUFFIX = "zip";
     private static final String GIF_SUFFIX = "gif";
+
+    /**
+     * 下载连接与读取超时（毫秒），与 Pixiv 下载保持一致
+     */
+    private static final int DOWNLOAD_TIMEOUT_MILLIS = 20_000;
 
     static {
         CONTENT_TYPE_SUFFIX_MAP.put("image/jpeg", "jpg");
@@ -95,13 +101,17 @@ public class ArtworkUtils {
         String suffix = getSuffix(artwork.getSourceUrl());
         String fileName = new File(downloadDir, artwork.getSourceArtworkId() + "." + suffix).getPath();
 
-        try (InputStream inputStream = new URL(artwork.getSourceUrl()).openConnection().getInputStream();
-             FileOutputStream outputStream = new FileOutputStream(fileName)) {
-            return download(inputStream, outputStream);
+        try {
+            URLConnection connection = new URL(artwork.getSourceUrl()).openConnection();
+            connection.setConnectTimeout(DOWNLOAD_TIMEOUT_MILLIS);
+            connection.setReadTimeout(DOWNLOAD_TIMEOUT_MILLIS);
+            try (InputStream inputStream = connection.getInputStream();
+                 FileOutputStream outputStream = new FileOutputStream(fileName)) {
+                return download(inputStream, outputStream);
+            }
         } catch (IOException e) {
             log.error("获取图片网络地址数据失败，请检查网络情况,errorMessage=[{}]", e.getMessage(), e);
             return false;
-
         }
     }
 
@@ -147,13 +157,15 @@ public class ArtworkUtils {
         String baseFileName = artwork.getSourceArtworkId() + "_p" + artwork.getPageNo() + "_" + title;
         File downloadDirFile = new File(downloadDir);
         String fileName = new File(downloadDirFile, baseFileName + "." + suffix).getPath();
-        // temp/user 目录是 pixiv 根目录下的同级目录，用路径层级计算，避免依赖分隔符字面量替换
+        // downloadDir 形如 <baseDownloadDir>/pixiv/<画师名-画师ID>/，向上取一层即 pixiv 根目录
+        // 校验目录名，避免层级不符合预期时把副本写到错误位置
         File artistDir = downloadDirFile.getParentFile();
-        File pixivRoot = artistDir == null ? null : artistDir.getParentFile();
+        File pixivRoot = artistDir != null && SourceConstant.PIXIV_SOURCE.equals(artistDir.getName()) ? artistDir : null;
         String targetDir;
         if (pixivRoot != null) {
             targetDir = new File(pixivRoot, userFlag ? "user" : "temp").getPath() + File.separator;
         } else {
+            log.warn("下载目录层级不符合 pixiv/<画师目录> 预期，跳过temp/user目录复制: {}", downloadDir);
             targetDir = downloadDir;
         }
         String targetFileName = new File(targetDir, baseFileName + "." + suffix).getPath();

@@ -158,7 +158,7 @@ public class YandeServiceImpl implements YandeService {
             String message = "标签[" + tags + "]未获取到有效页数，补充下载成功" + pageResult.supplementSuccess
                     + "张，失败" + pageResult.supplementFailed + "张";
             log.error(message);
-            return new DownloadOutcome(true, pageResult.supplementSuccess, pageResult.supplementFailed, message);
+            return new DownloadOutcome(true, pageResult.supplementFailed, message);
         }
         // 下载入口再次确认目录可用，避免目录在解析后被删除导致整批静默失败
         if (!ensureDownloadDir(tempDownloadDir)) {
@@ -167,15 +167,17 @@ public class YandeServiceImpl implements YandeService {
         }
 
         long start = System.currentTimeMillis();
-        int[] pageStats = downloadAllPages(baseUrl, tags, tempDownloadDir, pageResult.pages);
-        int success = pageResult.supplementSuccess + pageStats[0];
-        int failed = pageResult.supplementFailed + pageStats[1];
+        PageStats pageStats = downloadAllPages(baseUrl, tags, tempDownloadDir, pageResult.pages);
+        int success = pageResult.supplementSuccess + pageStats.success;
+        int failed = pageResult.supplementFailed + pageStats.failed;
+        int failedPages = pageStats.failedPages;
         long end = System.currentTimeMillis();
         log.info("耗时：{}秒", (end - start) / 1000);
-        String message = "标签[" + tags + "]" + (failed == 0 ? "下载完成" : "部分失败")
-                + "：成功" + success + "张，失败" + failed + "张";
+        String message = "标签[" + tags + "]" + (failed == 0 && failedPages == 0 ? "下载完成" : "部分失败")
+                + "：成功" + success + "张，失败" + failed + "张"
+                + (failedPages > 0 ? "，页面获取失败" + failedPages + "页" : "");
         log.info(message);
-        return new DownloadOutcome(true, success, failed, message);
+        return new DownloadOutcome(failedPages == 0, failed, message);
     }
 
     /**
@@ -223,28 +225,32 @@ public class YandeServiceImpl implements YandeService {
      * @param tempDownloadDir 临时下载目录路径
      * @param pages           总页数
      */
-    private int[] downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
+    private PageStats downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
         List<CompletableFuture<Void>> pageFutures = new ArrayList<>();
         List<Artwork> allUpdatedArtworks = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger failedPages = new AtomicInteger();
 
         for (int page = 1; page <= pages; page++) {
             CompletableFuture<Void> pageFuture = processSinglePage(
-                    baseUrl, tags, tempDownloadDir, page, allUpdatedArtworks);
+                    baseUrl, tags, tempDownloadDir, page, allUpdatedArtworks, failedPages);
             pageFutures.add(pageFuture);
         }
 
         CompletableFuture.allOf(pageFutures.toArray(new CompletableFuture[0])).join();
         updateDatabase(allUpdatedArtworks);
-        int success = 0;
-        int failed = 0;
+        PageStats stats = new PageStats();
+        stats.failedPages = failedPages.get();
         for (Artwork artwork : allUpdatedArtworks) {
             if (ArtworkStatusConstant.SUCCESS_STATUS.equals(artwork.getStatus())) {
-                success++;
+                stats.success++;
             } else {
-                failed++;
+                stats.failed++;
             }
         }
-        return new int[]{success, failed};
+        if (stats.failedPages > 0) {
+            log.error("标签[{}]共有{}页页面获取失败，本次下载结果不完整", tags, stats.failedPages);
+        }
+        return stats;
     }
 
     /**
@@ -256,19 +262,35 @@ public class YandeServiceImpl implements YandeService {
      * @param tempDownloadDir    临时下载目录路径
      * @param currentPage        当前页码
      * @param allUpdatedArtworks 所有更新的图片列表（线程安全）
+     * @param failedPages        页面获取/解析失败的累计计数（线程安全）
      * @return CompletableFuture对象
      */
     private CompletableFuture<Void> processSinglePage(
             String baseUrl, String tags, String tempDownloadDir, int currentPage,
-            List<Artwork> allUpdatedArtworks) {
+            List<Artwork> allUpdatedArtworks, AtomicInteger failedPages) {
 
         return CompletableFuture.<List<Artwork>>supplyAsync(() -> {
                     String pageUrl = baseUrl + "&page=" + currentPage;
-                    Document document = getDocumentWithRetry(pageUrl, "获取页面数据");
+                    Document document;
+                    try {
+                        document = getDocumentWithRetry(pageUrl, "获取页面数据");
+                    } catch (RuntimeException e) {
+                        log.error("获取第{}页页面数据异常，计入失败页数, pageUrl={}", currentPage, pageUrl, e);
+                        document = null;
+                    }
                     if (document == null) {
+                        log.error("获取第{}页页面数据失败，计入失败页数, pageUrl={}", currentPage, pageUrl);
+                        failedPages.incrementAndGet();
                         return Collections.emptyList();
                     }
-                    List<Artwork> artworks = initArtworkList(document, tags);
+                    List<Artwork> artworks;
+                    try {
+                        artworks = initArtworkList(document, tags);
+                    } catch (RuntimeException e) {
+                        log.error("解析第{}页图片列表异常，计入失败页数, pageUrl={}", currentPage, pageUrl, e);
+                        failedPages.incrementAndGet();
+                        return Collections.emptyList();
+                    }
                     return artworks != null ? artworks : Collections.emptyList();
                 }, executor)
                 // 必须用 thenCompose 把下载阶段串成异步链，不能在池内 join 等待池内任务，否则线程池会被自己饿死
@@ -761,25 +783,32 @@ public class YandeServiceImpl implements YandeService {
      */
     private static class DownloadOutcome {
         private final boolean entrySuccess;
-        private final int successCount;
         private final int failedCount;
         private final String message;
 
-        private DownloadOutcome(boolean entrySuccess, int successCount, int failedCount, String message) {
+        private DownloadOutcome(boolean entrySuccess, int failedCount, String message) {
             this.entrySuccess = entrySuccess;
-            this.successCount = successCount;
             this.failedCount = failedCount;
             this.message = message;
         }
 
         private static DownloadOutcome failure(String message) {
-            return new DownloadOutcome(false, 0, 0, message);
+            return new DownloadOutcome(false, 0, message);
         }
 
         private boolean isAllSuccess() {
             return entrySuccess && failedCount == 0;
         }
 
+    }
+
+    /**
+     * 全页下载统计结果
+     */
+    private static class PageStats {
+        private int success;
+        private int failed;
+        private int failedPages;
     }
 
     /**
