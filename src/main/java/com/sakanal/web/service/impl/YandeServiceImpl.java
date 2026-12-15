@@ -30,7 +30,9 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -117,10 +119,17 @@ public class YandeServiceImpl implements YandeService {
      * @param tags 搜索标签（原始 tag），最终会作为画师名使用
      */
     @Override
-    public void download(String tags) {
+    public String download(String tags) {
+        return doDownload(tags).message;
+    }
+
+    /**
+     * 执行单个标签下载并返回结构化结果（供接口与批量更新汇总使用）
+     */
+    private DownloadOutcome doDownload(String tags) {
         if (!StringUtils.hasText(tags)) {
             log.error("标签为空，无法下载");
-            return;
+            return DownloadOutcome.failure("标签为空，无法下载");
         }
         // artist 表按原始 tag 查找/保存，不做 trim，避免与历史原始名不一致
         String artistName = FileNameUtils.sanitize(tags);
@@ -131,38 +140,49 @@ public class YandeServiceImpl implements YandeService {
         // 初始化 SSL 设置（幂等，仅首次真正初始化）
         if (!initSsl()) {
             log.error("标签[{}]SSL初始化失败，本次跳过", tags);
-            return;
+            return DownloadOutcome.failure("标签[" + tags + "]下载失败：SSL初始化失败");
         }
 
         String baseUrl = YANDE_URL + "post?tags=" + encodeTag(tags);
         Document pageDocument = getDocument(baseUrl, "获取总页数");
         if (pageDocument == null) {
             log.error("标签[{}]获取总页数失败，本次跳过，artist记录已保留，后续可通过/upload自动重试", tags);
-            return;
+            return DownloadOutcome.failure("标签[" + tags + "]下载失败：获取总页数失败，artist记录已保留，后续可自动重试");
         }
         String tempDownloadDir = buildDownloadDir(artistName);
-        int pages = getPages(pageDocument, tags, artistName, tempDownloadDir);
-        if (pages <= 0) {
-            log.error("标签[{}]未获取到有效页数或目录创建失败，本次跳过", tags);
-            return;
+        PageResult pageResult = getPages(pageDocument, tags, artistName, tempDownloadDir);
+        if (pageResult.pages < 0) {
+            return DownloadOutcome.failure("标签[" + tags + "]下载失败：下载目录不可用");
+        }
+        if (pageResult.pages == 0) {
+            String message = "标签[" + tags + "]未获取到有效页数，补充下载成功" + pageResult.supplementSuccess
+                    + "张，失败" + pageResult.supplementFailed + "张";
+            log.error(message);
+            return new DownloadOutcome(true, pageResult.supplementSuccess, pageResult.supplementFailed, message);
         }
         // 下载入口再次确认目录可用，避免目录在解析后被删除导致整批静默失败
         if (!ensureDownloadDir(tempDownloadDir)) {
             log.error("标签[{}]下载目录不可用，本次跳过：{}", tags, tempDownloadDir);
-            return;
+            return DownloadOutcome.failure("标签[" + tags + "]下载失败：下载目录不可用");
         }
 
         long start = System.currentTimeMillis();
-        downloadAllPages(baseUrl, tags, tempDownloadDir, pages);
+        int[] pageStats = downloadAllPages(baseUrl, tags, tempDownloadDir, pageResult.pages);
+        int success = pageResult.supplementSuccess + pageStats[0];
+        int failed = pageResult.supplementFailed + pageStats[1];
         long end = System.currentTimeMillis();
         log.info("耗时：{}秒", (end - start) / 1000);
+        String message = "标签[" + tags + "]" + (failed == 0 ? "下载完成" : "部分失败")
+                + "：成功" + success + "张，失败" + failed + "张";
+        log.info(message);
+        return new DownloadOutcome(true, success, failed, message);
     }
 
     /**
      * 构建标签对应的下载目录，目录名统一使用清洗后的标签名
      */
     private String buildDownloadDir(String artistName) {
-        return baseDownloadDir + "\\" + YANDE_SOURCE + "\\" + artistName + "\\";
+        return baseDownloadDir + File.separator + YANDE_SOURCE + File.separator + artistName + File.separator;
     }
 
     /**
@@ -203,7 +223,7 @@ public class YandeServiceImpl implements YandeService {
      * @param tempDownloadDir 临时下载目录路径
      * @param pages           总页数
      */
-    private void downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
+    private int[] downloadAllPages(String baseUrl, String tags, String tempDownloadDir, int pages) {
         List<CompletableFuture<Void>> pageFutures = new ArrayList<>();
         List<Artwork> allUpdatedArtworks = Collections.synchronizedList(new ArrayList<>());
 
@@ -215,6 +235,16 @@ public class YandeServiceImpl implements YandeService {
 
         CompletableFuture.allOf(pageFutures.toArray(new CompletableFuture[0])).join();
         updateDatabase(allUpdatedArtworks);
+        int success = 0;
+        int failed = 0;
+        for (Artwork artwork : allUpdatedArtworks) {
+            if (ArtworkStatusConstant.SUCCESS_STATUS.equals(artwork.getStatus())) {
+                success++;
+            } else {
+                failed++;
+            }
+        }
+        return new int[]{success, failed};
     }
 
     /**
@@ -315,54 +345,114 @@ public class YandeServiceImpl implements YandeService {
     }
 
     @Override
-    public void againDownload() {
+    public String againDownload() {
         // 获取数据中状态为 default 和 fail 的数据
         List<Artwork> artworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
                 .eq(Artwork::getSource, YANDE_SOURCE)
                 .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
                         .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS)));
-        if (artworkList != null && !artworkList.isEmpty()) {
-            if (!initSsl()) {
-                return;
-            }
-            log.info("当前有{}图片需要进行补充下载", artworkList.size());
-            AtomicInteger count = new AtomicInteger(1);
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
-            List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
-
-            for (Artwork artwork : artworkList) {
-                CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                    String dirName = FileNameUtils.sanitize(artwork.getArtistName());
-                    String tempDownloadDir = buildDownloadDir(dirName);
-                    // 如果src是页面数据会去获取实际的图片数据，如果src是图片数据则直接进行下载
-                    if (download(artwork, tempDownloadDir)) {
-                        log.info("第{}张图片完成下载", count.getAndIncrement());
-                        artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
-                    } else {
-                        log.error("第{}张图片下载失败", count.getAndIncrement());
-                    }
-                    updatedArtworks.add(artwork);
-                }, executor);
-                futures.add(future);
-            }
-
-            // 等待所有下载任务完成
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-
-            if (!updatedArtworks.isEmpty()) {
-                artworkService.updateBatchById(updatedArtworks);
-            }
-        } else {
+        if (artworkList == null || artworkList.isEmpty()) {
             log.info("暂无图片需要补充下载");
+            return "暂无图片需要补充下载";
         }
+        if (!initSsl()) {
+            log.error("补充下载失败：SSL初始化失败");
+            return "补充下载失败：SSL初始化失败";
+        }
+        log.info("当前有{}图片需要进行补充下载", artworkList.size());
+
+        // 先按目录分组做可写校验，目录不可用的作品直接计入失败，避免逐张尝试后接口无感知
+        Map<String, Boolean> dirStatus = new HashMap<>();
+        List<Artwork> pendingArtworks = new ArrayList<>();
+        int dirFailed = 0;
+        for (Artwork artwork : artworkList) {
+            String dirName = FileNameUtils.sanitize(artwork.getArtistName());
+            if (!StringUtils.hasText(dirName)) {
+                dirFailed++;
+                continue;
+            }
+            String tempDownloadDir = buildDownloadDir(dirName);
+            Boolean valid = dirStatus.get(tempDownloadDir);
+            if (valid == null) {
+                valid = ensureDownloadDir(tempDownloadDir);
+                dirStatus.put(tempDownloadDir, valid);
+            }
+            if (!valid) {
+                dirFailed++;
+                continue;
+            }
+            pendingArtworks.add(artwork);
+        }
+        if (dirFailed > 0) {
+            log.error("补充下载：{}张作品因下载目录不可用被跳过", dirFailed);
+        }
+
+        AtomicInteger count = new AtomicInteger(1);
+        AtomicInteger failedCount = new AtomicInteger(dirFailed);
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        List<Artwork> updatedArtworks = Collections.synchronizedList(new ArrayList<>());
+
+        for (Artwork artwork : pendingArtworks) {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                String dirName = FileNameUtils.sanitize(artwork.getArtistName());
+                String tempDownloadDir = buildDownloadDir(dirName);
+                // 如果src是页面数据会去获取实际的图片数据，如果src是图片数据则直接进行下载
+                if (download(artwork, tempDownloadDir)) {
+                    log.info("第{}张图片完成下载", count.getAndIncrement());
+                    artwork.setStatus(ArtworkStatusConstant.SUCCESS_STATUS);
+                } else {
+                    log.error("第{}张图片下载失败", count.getAndIncrement());
+                    failedCount.incrementAndGet();
+                }
+                updatedArtworks.add(artwork);
+            }, executor);
+            futures.add(future);
+        }
+
+        // 等待所有下载任务完成
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+
+        if (!updatedArtworks.isEmpty()) {
+            artworkService.updateBatchById(updatedArtworks);
+        }
+        int success = artworkList.size() - failedCount.get();
+        String message = "补充下载完成：成功" + success + "张，失败" + failedCount.get() + "张";
+        log.info(message);
+        return message;
     }
 
     @Override
-    public void update() {
+    public String update() {
         List<Artist> artistList = artistService.list(new LambdaQueryWrapper<Artist>().eq(Artist::getSource, YANDE_SOURCE));
-        if (artistList != null && !artistList.isEmpty()) {
-            artistList.forEach(artist -> download(artist.getArtistName()));
+        if (artistList == null || artistList.isEmpty()) {
+            log.info("暂无需要更新的Yande标签");
+            return "暂无需要更新的Yande标签";
         }
+        int successTags = 0;
+        List<String> failedTags = new ArrayList<>();
+        for (Artist artist : artistList) {
+            String tag = artist.getArtistName();
+            try {
+                DownloadOutcome outcome = doDownload(tag);
+                log.info(outcome.message);
+                if (outcome.isAllSuccess()) {
+                    successTags++;
+                } else {
+                    failedTags.add(tag);
+                }
+            } catch (Exception e) {
+                failedTags.add(tag);
+                log.error("标签[{}]更新异常", tag, e);
+            }
+        }
+        String message;
+        if (failedTags.isEmpty()) {
+            message = "更新完成：共" + artistList.size() + "个标签，全部成功";
+        } else {
+            message = "更新结束：成功" + successTags + "个标签，失败" + failedTags.size() + "个标签，失败标签：" + String.join(",", failedTags);
+        }
+        log.info(message);
+        return message;
     }
 
     /**
@@ -378,34 +468,53 @@ public class YandeServiceImpl implements YandeService {
      * @param downloadDir  下载目录路径
      * @return 总页数，解析失败或目录不可用时返回0
      */
-    private int getPages(Document pageDocument, String rawTags, String artistName, String downloadDir) {
+    private PageResult getPages(Document pageDocument, String rawTags, String artistName, String downloadDir) {
+        PageResult result = new PageResult();
         int total = parseTotalPages(pageDocument);
-        if (total <= 0) {
-            log.error("标签[{}]总页数解析失败，停止本次下载", rawTags);
-            return 0;
+        if (total <= 0 && hasPostItems(pageDocument)) {
+            // 单页结果可能没有分页容器，或分页结构变化；只要存在作品列表就按 1 页继续
+            log.info("标签[{}]未解析到分页信息，但存在作品列表，按1页处理", rawTags);
+            total = 1;
         }
         if (!ensureDownloadDir(downloadDir)) {
             log.error("标签[{}]创建下载目录失败：{}", rawTags, downloadDir);
-            return 0;
+            result.pages = -1;
+            return result;
         }
         createArtistIfNotExists(rawTags);
         // 首次下载与目录已存在两种情况都要补下历史失败记录，避免新目录永远无法自愈
-        redownloadFailedArtworks(artistName, downloadDir);
-        return total;
+        int[] supplementStats = redownloadFailedArtworks(artistName, downloadDir);
+        result.supplementSuccess = supplementStats[0];
+        result.supplementFailed = supplementStats[1];
+        result.pages = total;
+        return result;
+    }
+
+    /**
+     * 判断页面是否存在作品条目，用于分页容器缺失时兜底按单页处理
+     */
+    private boolean hasPostItems(Document pageDocument) {
+        if (pageDocument == null) {
+            return false;
+        }
+        Element postList = pageDocument.getElementById("post-list-posts");
+        return postList != null && !postList.getElementsByTag("li").isEmpty();
     }
 
     /**
      * 补下数据库中该标签历史失败/未完成的作品
      * 首次下载（目录原本不存在）与目录已存在时都会执行
+     *
+     * @return [成功数量, 失败数量]
      */
-    private void redownloadFailedArtworks(String artistName, String downloadDir) {
+    private int[] redownloadFailedArtworks(String artistName, String downloadDir) {
         List<Artwork> artworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
                 .eq(Artwork::getSource, YANDE_SOURCE)
                 .eq(Artwork::getArtistName, artistName)
                 .and(query -> query.eq(Artwork::getStatus, ArtworkStatusConstant.DEFAULT_STATUS)
                         .or().eq(Artwork::getStatus, ArtworkStatusConstant.FAIL_STATUS)));
         if (artworkList.isEmpty()) {
-            return;
+            return new int[]{0, 0};
         }
         log.info("标签[{}]存在{}张历史未完成/失败图片，开始补充下载", artistName, artworkList.size());
         List<CompletableFuture<Void>> futures = new ArrayList<>();
@@ -430,6 +539,7 @@ public class YandeServiceImpl implements YandeService {
         if (!updatedArtworks.isEmpty()) {
             artworkService.updateBatchById(updatedArtworks);
         }
+        return new int[]{updatedArtworks.size(), artworkList.size() - updatedArtworks.size()};
     }
 
     /**
@@ -471,7 +581,7 @@ public class YandeServiceImpl implements YandeService {
             artwork.setArtistSourceId(id);
             artwork.setSourceUrl(SourceConstant.YANDE_URL + href);
             artwork.setSourceArtworkId(Long.valueOf(sourceArtworkId));
-            artwork.setArtistName(rawTags);
+            artwork.setArtistName(artistName);
             artwork.setPageNo(1);
             artwork.setTotalPageCount(1);
             artwork.setStatus(ArtworkStatusConstant.DEFAULT_STATUS);
@@ -644,5 +754,40 @@ public class YandeServiceImpl implements YandeService {
             artistService.save(artist);
             log.info("创建画师{}成功", artistName);
         }
+    }
+
+    /**
+     * 单标签下载结果
+     */
+    private static class DownloadOutcome {
+        private final boolean entrySuccess;
+        private final int successCount;
+        private final int failedCount;
+        private final String message;
+
+        private DownloadOutcome(boolean entrySuccess, int successCount, int failedCount, String message) {
+            this.entrySuccess = entrySuccess;
+            this.successCount = successCount;
+            this.failedCount = failedCount;
+            this.message = message;
+        }
+
+        private static DownloadOutcome failure(String message) {
+            return new DownloadOutcome(false, 0, 0, message);
+        }
+
+        private boolean isAllSuccess() {
+            return entrySuccess && failedCount == 0;
+        }
+
+    }
+
+    /**
+     * 标签页数解析与目录准备结果
+     */
+    private static class PageResult {
+        private int pages;
+        private int supplementSuccess;
+        private int supplementFailed;
     }
 }

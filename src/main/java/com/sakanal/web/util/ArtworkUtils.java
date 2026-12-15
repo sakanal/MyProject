@@ -93,7 +93,7 @@ public class ArtworkUtils {
             return false;
         }
         String suffix = getSuffix(artwork.getSourceUrl());
-        String fileName = downloadDir + artwork.getSourceArtworkId() + "." + suffix;
+        String fileName = new File(downloadDir, artwork.getSourceArtworkId() + "." + suffix).getPath();
 
         try (InputStream inputStream = new URL(artwork.getSourceUrl()).openConnection().getInputStream();
              FileOutputStream outputStream = new FileOutputStream(fileName)) {
@@ -145,14 +145,18 @@ public class ArtworkUtils {
         // 对历史记录中残留的未清洗标题做一次运行时清洗，保证老的失败记录重试时也能正常落盘
         String title = FileNameUtils.sanitize(artwork.getTitle());
         String baseFileName = artwork.getSourceArtworkId() + "_p" + artwork.getPageNo() + "_" + title;
-        String fileName = downloadDir + baseFileName + "." + suffix;
+        File downloadDirFile = new File(downloadDir);
+        String fileName = new File(downloadDirFile, baseFileName + "." + suffix).getPath();
+        // temp/user 目录是 pixiv 根目录下的同级目录，用路径层级计算，避免依赖分隔符字面量替换
+        File artistDir = downloadDirFile.getParentFile();
+        File pixivRoot = artistDir == null ? null : artistDir.getParentFile();
         String targetDir;
-        if (userFlag) {
-            targetDir = downloadDir.replace(artwork.getArtistName() + "-" + artwork.getArtistSourceId() + "\\", "user\\");
+        if (pixivRoot != null) {
+            targetDir = new File(pixivRoot, userFlag ? "user" : "temp").getPath() + File.separator;
         } else {
-            targetDir = downloadDir.replace(artwork.getArtistName() + "-" + artwork.getArtistSourceId() + "\\", "temp\\");
+            targetDir = downloadDir;
         }
-        String targetFileName = targetDir + baseFileName + "." + suffix;
+        String targetFileName = new File(targetDir, baseFileName + "." + suffix).getPath();
 
         boolean isDownloaded;
         try (FileOutputStream outputStream = new FileOutputStream(fileName)) {
@@ -189,8 +193,8 @@ public class ArtworkUtils {
             return;
         }
 
-        File zipFile = new File(downloadDir + baseFileName + "." + ZIP_SUFFIX);
-        File gifFile = new File(downloadDir + baseFileName + "." + GIF_SUFFIX);
+        File zipFile = new File(downloadDir, baseFileName + "." + ZIP_SUFFIX);
+        File gifFile = new File(downloadDir, baseFileName + "." + GIF_SUFFIX);
         boolean isGenerated = UgoiraGifConverter.convertZipToGif(zipFile, frameList, gifFile);
         if (!isGenerated) {
             // 转换失败时 zip 文件仍可正常使用，保留 zip 并只记录失败，不影响本次下载结果
@@ -199,7 +203,7 @@ public class ArtworkUtils {
         }
 
         // 与图片一致地复制一份到 temp/artist 目录，保证更新记录中也能看到动图
-        copyFile(gifFile.getPath(), targetDir + baseFileName + "." + GIF_SUFFIX);
+        copyFile(gifFile.getPath(), new File(targetDir, baseFileName + "." + GIF_SUFFIX).getPath());
         log.info("动图gif生成完成, sourceArtworkId={}, gif={}", artwork.getSourceArtworkId(), gifFile.getPath());
     }
 

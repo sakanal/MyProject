@@ -15,6 +15,7 @@ import com.sakanal.web.service.ArtworkService;
 import com.sakanal.web.service.PixivService;
 import com.sakanal.web.service.ArtistService;
 import com.sakanal.web.util.ArtworkUtils;
+import com.sakanal.web.util.FileNameUtils;
 import com.sakanal.web.util.PixivUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -125,22 +126,49 @@ public class PixivServiceImpl implements PixivService {
     public void update() {
         //从数据库中获取所有关注的Pixiv画师
         List<Artist> followedArtistList = artistService.list(new LambdaQueryWrapper<Artist>().eq(Artist::getSource, SourceConstant.PIXIV_SOURCE));
-        followedArtistList.forEach(artist -> {
-            // 针对每一个画师获取所有图片列表数据的基础数据，此时数据不存在url和title，并且未对图片组数据进行处理
-            List<Artwork> initialArtworkList = pixivUtils.initArtworkList(artist.getSourceArtistId(), artist.getArtistName());
-            if (initialArtworkList != null && !initialArtworkList.isEmpty()) {
-                // 获取已存在的图片列表
-                List<Artwork> existingArtworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
-                        .eq(Artwork::getSource, SourceConstant.PIXIV_SOURCE)
-                        .eq(Artwork::getArtistSourceId, artist.getSourceArtistId()));
-                // 处理新作品，根据情况决定是否使用用户模式下载
-                boolean useUserMode = existingArtworkList.isEmpty();
-                processNewArtworks(artist.getSourceArtistId(), artist.getArtistName(), initialArtworkList, existingArtworkList, useUserMode);
-            } else {
-                log.info("图片初始化失败，请检查网站是否更新");
-            }
-        });
+        if (followedArtistList.isEmpty()) {
+            log.info("暂无关注的Pixiv画师");
+            return;
+        }
+        // 按画师并发提交到线程池，画师内部下载阶段返回 Future 不阻塞池线程，避免逐画师串行
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        for (Artist artist : followedArtistList) {
+            CompletableFuture<CompletableFuture<Void>> prepared = CompletableFuture.supplyAsync(
+                    () -> prepareArtistUpdate(artist),
+                    executor);
+            CompletableFuture<Void> future = prepared
+                    .thenCompose(task -> task)
+                    .exceptionally(ex -> {
+                        log.error("画师{}（id={}）更新异常", artist.getArtistName(), artist.getSourceArtistId(), ex);
+                        return null;
+                    });
+            futures.add(future);
+        }
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
         log.info("更新完成");
+    }
+
+    /**
+     * 拉取单个画师的新作品并返回下载任务 Future（不阻塞当前线程）
+     *
+     * @param artist 关注的画师
+     * @return 该画师下载任务的 Future
+     */
+    private CompletableFuture<Void> prepareArtistUpdate(Artist artist) {
+        // 针对每一个画师获取所有图片列表数据的基础数据，此时数据不存在url和title，并且未对图片组数据进行处理
+        List<Artwork> initialArtworkList = pixivUtils.initArtworkList(artist.getSourceArtistId(), artist.getArtistName());
+        if (initialArtworkList == null || initialArtworkList.isEmpty()) {
+            log.info("画师{}（id={}）图片初始化失败或暂无新作品，请检查网站是否更新", artist.getArtistName(), artist.getSourceArtistId());
+            return CompletableFuture.completedFuture(null);
+        }
+        // 获取已存在的图片列表
+        List<Artwork> existingArtworkList = artworkService.list(new LambdaQueryWrapper<Artwork>()
+                .eq(Artwork::getSource, SourceConstant.PIXIV_SOURCE)
+                .eq(Artwork::getArtistSourceId, artist.getSourceArtistId()));
+        // 处理新作品，根据情况决定是否使用用户模式下载
+        boolean useUserMode = existingArtworkList.isEmpty();
+        return processNewArtworksAsync(artist.getSourceArtistId(), artist.getArtistName(),
+                initialArtworkList, existingArtworkList, useUserMode);
     }
 
     /**
@@ -160,27 +188,38 @@ public class PixivServiceImpl implements PixivService {
      * @param defaultUseUserMode  默认是否使用用户模式下载（用户模式会将作品下载到 user 目录而非 temp 目录）
      */
     private void processNewArtworks(Long artistId, String artistName, List<Artwork> initialArtworkList, List<Artwork> existingArtworkList, boolean defaultUseUserMode) {
+        processNewArtworksAsync(artistId, artistName, initialArtworkList, existingArtworkList, defaultUseUserMode).join();
+    }
+
+    /**
+     * 处理新图片的公共方法（异步版本）
+     * 拉取作品列表与保存为同步数据库操作，下载阶段返回 Future，由调用链组合而非在池内阻塞等待
+     *
+     * @return 该画师新作品下载完成并回写数据库的 Future
+     */
+    private CompletableFuture<Void> processNewArtworksAsync(Long artistId, String artistName, List<Artwork> initialArtworkList, List<Artwork> existingArtworkList, boolean defaultUseUserMode) {
         // 剔除已下载的图片数据
         List<Artwork> newArtworkList = new ArrayList<>(initialArtworkList);
         newArtworkList.removeAll(existingArtworkList);
-        if (!newArtworkList.isEmpty()) {
-            // 获取最终所需的图片数据，并对图片组数据进行处理
-            List<Artwork> processedArtworkList = getResultArtworkList(artistId, newArtworkList);
-            if (!processedArtworkList.isEmpty()) {
-                boolean isBatchSaved = artworkService.saveBatch(processedArtworkList);
-                log.info("画师：{}\tid：{}\t{}张新画作", artistName, artistId, processedArtworkList.size());
-                log.info("图片数据持久化：{}", isBatchSaved ? "成功" : "失败");
-                if (isBatchSaved) {
-                    // 根据作品数量决定是否使用用户模式下载
-                    boolean useUserMode = defaultUseUserMode || processedArtworkList.size() > 100;
-                    downloadArtwork(processedArtworkList, useUserMode);
-                } else {
-                    log.error("请重新再试，参数为：artistId={}, artistName={}", artistId, artistName);
-                }
-            }
-        } else {
+        if (newArtworkList.isEmpty()) {
             log.info("画师：{}\tid：{}\t暂无新画作", artistName, artistId);
+            return CompletableFuture.completedFuture(null);
         }
+        // 获取最终所需的图片数据，并对图片组数据进行处理
+        List<Artwork> processedArtworkList = getResultArtworkList(artistId, newArtworkList);
+        if (processedArtworkList.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        boolean isBatchSaved = artworkService.saveBatch(processedArtworkList);
+        log.info("画师：{}\tid：{}\t{}张新画作", artistName, artistId, processedArtworkList.size());
+        log.info("图片数据持久化：{}", isBatchSaved ? "成功" : "失败");
+        if (!isBatchSaved) {
+            log.error("请重新再试，参数为：artistId={}, artistName={}", artistId, artistName);
+            return CompletableFuture.completedFuture(null);
+        }
+        // 根据作品数量决定是否使用用户模式下载
+        boolean useUserMode = defaultUseUserMode || processedArtworkList.size() > 100;
+        return downloadArtworksAsync(processedArtworkList, useUserMode);
     }
 
     /**
@@ -473,29 +512,55 @@ public class PixivServiceImpl implements PixivService {
         }
 
         String oldArtistName = artist.getArtistName();
-        if (newArtistName.equals(oldArtistName)) {
+        // 目录与落库统一使用清洗后的画师名
+        String normalizedNewName = FileNameUtils.sanitize(newArtistName);
+        String normalizedOldName = FileNameUtils.sanitize(oldArtistName);
+        if (newArtistName.equals(oldArtistName) && normalizedOldName.equals(normalizedNewName)) {
             log.info("新画师名与旧画师名相同，无需修改，画师ID：{}", artistId);
             return true;
         }
 
-        // 2. 构建下载目录路径
-        File oldDir = new File(baseDownloadDir, SourceConstant.PIXIV_SOURCE + File.separator + oldArtistName + "-" + artistId);
-        if (!oldDir.exists()) {
-            log.info("画师目录不存在，直接更新数据库，画师ID：{}", artistId);
-            return updateArtistAndRelatedData(artistId, artist, newArtistName);
+        // 2. 构建下载目录路径：旧目录可能是按原始名或清洗名创建的历史目录，两个候选都要检查
+        File pixivRoot = new File(baseDownloadDir, SourceConstant.PIXIV_SOURCE);
+        File oldDir = null;
+        for (String oldNameCandidate : distinctNames(oldArtistName, normalizedOldName)) {
+            File candidate = new File(pixivRoot, oldNameCandidate + "-" + artistId);
+            if (candidate.exists()) {
+                oldDir = candidate;
+                break;
+            }
         }
+        // 3. 新目录名使用清洗后的名称，保证与落库值及后续下载路径一致
+        File newDir = new File(pixivRoot, normalizedNewName + "-" + artistId);
 
-        // 3. 重命名目录
-        File newDir = new File(baseDownloadDir, SourceConstant.PIXIV_SOURCE + File.separator + newArtistName + "-" + artistId);
-        boolean renameTo = oldDir.renameTo(newDir);
-        if (!renameTo) {
-            log.error("目录重命名失败，旧目录：{}, 新目录：{}", oldDir.getPath(), newDir.getPath());
-            return false;
+        if (oldDir == null) {
+            log.info("画师目录不存在，直接更新数据库，画师ID：{}", artistId);
+            return updateArtistAndRelatedData(artistId, artist, normalizedNewName);
         }
-        log.info("目录重命名成功，旧目录：{}, 新目录：{}", oldDir.getPath(), newDir.getPath());
+        if (!oldDir.getAbsoluteFile().equals(newDir.getAbsoluteFile())) {
+            boolean renameTo = oldDir.renameTo(newDir);
+            if (!renameTo) {
+                log.error("目录重命名失败，旧目录：{}, 新目录：{}", oldDir.getPath(), newDir.getPath());
+                return false;
+            }
+            log.info("目录重命名成功，旧目录：{}, 新目录：{}", oldDir.getPath(), newDir.getPath());
+        }
 
         // 4. 更新数据库中的画师信息和相关数据
-        return updateArtistAndRelatedData(artistId, artist, newArtistName);
+        return updateArtistAndRelatedData(artistId, artist, normalizedNewName);
+    }
+
+    /**
+     * 去重后的目录名候选，用于兼容历史原始名目录与清洗名目录
+     */
+    private List<String> distinctNames(String... names) {
+        List<String> result = new ArrayList<>();
+        for (String name : names) {
+            if (StringUtils.hasText(name) && !result.contains(name)) {
+                result.add(name);
+            }
+        }
+        return result;
     }
 
     /**
@@ -721,7 +786,7 @@ public class PixivServiceImpl implements PixivService {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
                 try (ArtworkResourceDto artworkResource = pixivUtils.openArtworkResource(artwork)) {
                     if (artworkResource != null) {
-                        String downloadDir = baseDownloadDir + "\\" + SourceConstant.PIXIV_SOURCE + "\\" + artwork.getArtistName() + "-" + artwork.getArtistSourceId() + "\\";
+                        String downloadDir = baseDownloadDir + File.separator + SourceConstant.PIXIV_SOURCE + File.separator + artwork.getArtistName() + "-" + artwork.getArtistSourceId() + File.separator;
                         boolean isDownloaded = ArtworkUtils.downloadArtwork(downloadDir, artwork, artworkResource, SourceConstant.PIXIV_SOURCE, useUserMode);
 
                         if (isDownloaded) {

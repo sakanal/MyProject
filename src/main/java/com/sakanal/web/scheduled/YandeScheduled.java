@@ -21,16 +21,16 @@ public class YandeScheduled {
     @Scheduled(cron = "0 0 1 * * ?")
     public void again() {
         log.info("开始进行补充更新");
-        yandeService.againDownload();
-        log.info("补充更新完成");
+        String message = yandeService.againDownload();
+        log.info("补充更新结束：{}", message);
     }
 
     @TakeLock(lockName = "yandeLock")
     @Scheduled(cron = "0 0 2 * * ?")
     public void upload() {
         log.info("开始进行自动更新");
-        yandeService.update();
-        log.info("自动更新完成");
+        String message = yandeService.update();
+        log.info("自动更新结束：{}", message);
     }
 }
 
