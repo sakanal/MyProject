@@ -165,10 +165,11 @@ public class ArtworkUtils {
         if (pixivRoot != null) {
             targetDir = new File(pixivRoot, userFlag ? "user" : "temp").getPath() + File.separator;
         } else {
+            // 不能用 downloadDir 兜底：源文件就在该目录下，复制到同目录会覆盖并清空已下载的图片
             log.warn("下载目录层级不符合 pixiv/<画师目录> 预期，跳过temp/user目录复制: {}", downloadDir);
-            targetDir = downloadDir;
+            targetDir = null;
         }
-        String targetFileName = new File(targetDir, baseFileName + "." + suffix).getPath();
+        String targetFileName = targetDir == null ? null : new File(targetDir, baseFileName + "." + suffix).getPath();
 
         boolean isDownloaded;
         try (FileOutputStream outputStream = new FileOutputStream(fileName)) {
@@ -196,7 +197,7 @@ public class ArtworkUtils {
      * @param artwork      动图信息，需包含帧列表
      * @param downloadDir  下载目录
      * @param baseFileName 不含扩展名的文件名
-     * @param targetDir    temp/artist 目录，gif 需要与 zip 一样复制一份过去
+     * @param targetDir    temp/artist 目录，gif 需要与 zip 一样复制一份过去；为 null 时只生成不复制
      */
     private static void generateUgoiraGif(Artwork artwork, String downloadDir, String baseFileName, String targetDir) {
         List<UgoiraFrameDto> frameList = artwork.getUgoiraFrameDtoList();
@@ -215,7 +216,9 @@ public class ArtworkUtils {
         }
 
         // 与图片一致地复制一份到 temp/artist 目录，保证更新记录中也能看到动图
-        copyFile(gifFile.getPath(), new File(targetDir, baseFileName + "." + GIF_SUFFIX).getPath());
+        if (targetDir != null) {
+            copyFile(gifFile.getPath(), new File(targetDir, baseFileName + "." + GIF_SUFFIX).getPath());
+        }
         log.info("动图gif生成完成, sourceArtworkId={}, gif={}", artwork.getSourceArtworkId(), gifFile.getPath());
     }
 
@@ -266,6 +269,15 @@ public class ArtworkUtils {
                 // 下载的文件不存在表示该文件下载失败
                 return false;
             }
+            if (targetDir == null || targetFileName == null) {
+                // 未解析到有效的 temp/user 目录，仅跳过复制，已下载的文件保持完整
+                log.warn("未解析到有效的temp/user目录，跳过图片复制: {}", fileName);
+                return true;
+            }
+            if (isSameFile(originFile, new File(targetFileName))) {
+                log.warn("源文件与目标文件路径相同，跳过复制: {}", fileName);
+                return true;
+            }
             File targetFileDir = createDir(targetDir);
             if (targetFileDir == null) {
                 log.error("创建temp文件夹失败，无法记录更新数据");
@@ -292,6 +304,12 @@ public class ArtworkUtils {
         File originFile = new File(sourceFile);
         if (!originFile.exists()) {
             log.error("源文件不存在: {}", sourceFile);
+            return;
+        }
+        if (isSameFile(originFile, new File(targetFile))) {
+            // 同一路径复制会先截断源文件再读到 0 字节，直接跳过避免数据损坏
+            log.warn("源文件与目标文件路径相同，跳过复制: {}", sourceFile);
+            return;
         }
 
         try (FileInputStream fis = new FileInputStream(originFile);
@@ -305,6 +323,18 @@ public class ArtworkUtils {
             log.error("文件读取失败, errorMessage=[{}]", e.getMessage(), e);
         } catch (IOException e) {
             log.error("文件复制失败--{}, errorMessage=[{}]", sourceFile, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 判断两个路径是否指向同一文件
+     * 优先比较规范化路径（消除相对路径、符号链接、分隔符差异），解析失败时回退为绝对路径比较
+     */
+    private static boolean isSameFile(File first, File second) {
+        try {
+            return first.getCanonicalFile().equals(second.getCanonicalFile());
+        } catch (IOException e) {
+            return first.getAbsoluteFile().equals(second.getAbsoluteFile());
         }
     }
 
