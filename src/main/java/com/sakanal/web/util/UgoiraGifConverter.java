@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -103,7 +104,8 @@ public class UgoiraGifConverter {
 
         // 先写临时文件，编码成功后再替换目标文件：
         // 失败时既不残留半成品，也不会把上一次已生成的正常 gif 截成空文件
-        File tempGifFile = new File(gifFile.getPath() + TEMP_SUFFIX);
+        // 临时文件名带唯一后缀，避免同一作品并发转换时互相覆盖
+        File tempGifFile = new File(gifFile.getPath() + "." + UUID.randomUUID() + TEMP_SUFFIX);
 
         try (ZipFile zipFile = new ZipFile(ugoiraZipFile)) {
             boolean isEncoded;

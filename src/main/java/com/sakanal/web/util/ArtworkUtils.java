@@ -10,9 +10,14 @@ import org.springframework.util.StringUtils;
 import java.io.*;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 图片下载工具类
@@ -37,6 +42,26 @@ public class ArtworkUtils {
     private static final String GIF_SUFFIX = "gif";
 
     /**
+     * 动图 zip 在画师目录下的存放子目录
+     */
+    private static final String ZIP_SUB_DIR = "zip";
+
+    /**
+     * 下载中间文件扩展名，成功后原子替换目标文件
+     */
+    private static final String TEMP_SUFFIX = ".tmp";
+
+    /**
+     * 按作品分段的锁数量，避免同一作品并发下载/转换时互相覆盖或占用冲突
+     */
+    private static final int ARTWORK_LOCK_STRIPES = 64;
+
+    /**
+     * 按作品分段锁，仅用于动图 zip 替换与 gif 生成的串行化
+     */
+    private static final ReentrantLock[] ARTWORK_LOCKS = new ReentrantLock[ARTWORK_LOCK_STRIPES];
+
+    /**
      * 下载连接与读取超时（毫秒），与 Pixiv 下载保持一致
      */
     private static final int DOWNLOAD_TIMEOUT_MILLIS = 20_000;
@@ -49,6 +74,9 @@ public class ArtworkUtils {
         CONTENT_TYPE_SUFFIX_MAP.put("image/gif", "gif");
         CONTENT_TYPE_SUFFIX_MAP.put("image/webp", "webp");
         CONTENT_TYPE_SUFFIX_MAP.put("application/zip", "zip");
+        for (int i = 0; i < ARTWORK_LOCK_STRIPES; i++) {
+            ARTWORK_LOCKS[i] = new ReentrantLock();
+        }
     }
 
     /**
@@ -152,11 +180,15 @@ public class ArtworkUtils {
         String sourceUrl = artwork.getSourceUrl();
         // 以响应头类型为准确定扩展名，避免 URL 后缀与实际内容不一致
         String suffix = getSuffix(sourceUrl, artworkResource.getContentType());
+        boolean isUgoira = ZIP_SUFFIX.equals(suffix);
         // 对历史记录中残留的未清洗标题做一次运行时清洗，保证老的失败记录重试时也能正常落盘
         String title = FileNameUtils.sanitize(artwork.getTitle());
         String baseFileName = artwork.getSourceArtworkId() + "_p" + artwork.getPageNo() + "_" + title;
         File downloadDirFile = new File(downloadDir);
-        String fileName = new File(downloadDirFile, baseFileName + "." + suffix).getPath();
+        File artworkFile = resolveArtworkFile(downloadDirFile, baseFileName, suffix, isUgoira);
+        if (artworkFile == null) {
+            return false;
+        }
         // downloadDir 形如 <baseDownloadDir>/pixiv/<画师名-画师ID>/，向上取一层即 pixiv 根目录
         // 校验目录名，避免层级不符合预期时把副本写到错误位置
         File artistDir = downloadDirFile.getParentFile();
@@ -169,25 +201,114 @@ public class ArtworkUtils {
             log.warn("下载目录层级不符合 pixiv/<画师目录> 预期，跳过temp/user目录复制: {}", downloadDir);
             targetDir = null;
         }
-        String targetFileName = targetDir == null ? null : new File(targetDir, baseFileName + "." + suffix).getPath();
+        if (isUgoira) {
+            // zip 只保存在画师目录的 zip 子目录，不再复制到 temp/user
+            // 同一作品的 zip 替换与 gif 生成必须串行，避免 Windows 上 ZipFile 占用导致替换失败或互相覆盖
+            ReentrantLock artworkLock = getArtworkLock(artwork);
+            artworkLock.lock();
+            try {
+                if (!downloadAtomically(artworkResource.getInputStream(), artworkFile)) {
+                    return false;
+                }
+                generateUgoiraGif(artwork, artworkFile, downloadDir, baseFileName, targetDir);
+                return true;
+            } finally {
+                artworkLock.unlock();
+            }
+        }
 
+        String targetFileName = targetDir == null ? null : new File(targetDir, baseFileName + "." + suffix).getPath();
         boolean isDownloaded;
-        try (FileOutputStream outputStream = new FileOutputStream(fileName)) {
-            isDownloaded = download(artworkResource.getInputStream(), outputStream, fileName, targetDir, targetFileName);
+        try (FileOutputStream outputStream = new FileOutputStream(artworkFile)) {
+            isDownloaded = download(artworkResource.getInputStream(), outputStream, artworkFile.getPath(), targetDir, targetFileName);
         } catch (IOException e) {
             log.error("无法建立图片路径，请检查图片标题是否存在无效数据,errorMessage=[{}]", e.getMessage(), e);
             return false;
         }
+        return isDownloaded;
+    }
 
-        if (!isDownloaded) {
+    /**
+     * 获取作品对应的分段锁，按作品 ID 与页码哈希取模，保证同一作品落到同一把锁
+     *
+     * @param artwork 作品信息
+     * @return 分段锁
+     */
+    private static ReentrantLock getArtworkLock(Artwork artwork) {
+        int stripe = Math.floorMod(Objects.hash(artwork.getSourceArtworkId(), artwork.getPageNo()), ARTWORK_LOCK_STRIPES);
+        return ARTWORK_LOCKS[stripe];
+    }
+
+    /**
+     * 解析作品落盘路径：动图 zip 放入画师目录下的 zip 子目录并确保目录存在，其余文件保持在画师目录
+     *
+     * @param artistDir    画师目录
+     * @param baseFileName 不含扩展名的文件名
+     * @param suffix       文件后缀
+     * @param isUgoira     是否为动图 zip
+     * @return 目标文件，目录创建失败时返回 null
+     */
+    private static File resolveArtworkFile(File artistDir, String baseFileName, String suffix, boolean isUgoira) {
+        if (!isUgoira) {
+            return new File(artistDir, baseFileName + "." + suffix);
+        }
+        File zipDir = createDir(new File(artistDir, ZIP_SUB_DIR).getPath());
+        if (zipDir == null) {
+            log.error("创建动图zip目录失败，无法保存zip: {}", new File(artistDir, ZIP_SUB_DIR).getPath());
+            return null;
+        }
+        return new File(zipDir, baseFileName + "." + suffix);
+    }
+
+    /**
+     * 下载到临时文件，成功后再原子替换目标文件，避免下载中断残留半成品或破坏已有文件
+     *
+     * @param inputStream 资源输入流
+     * @param targetFile  目标文件
+     * @return 是否下载并替换成功
+     */
+    private static boolean downloadAtomically(InputStream inputStream, File targetFile) {
+        if (inputStream == null || targetFile == null) {
+            log.error("原子下载参数为空");
             return false;
         }
-
-        // 动图下载到的是帧图片压缩包，再生成一份 gif，效果与 pixiv 网页上看到的一致
-        if (ZIP_SUFFIX.equals(suffix)) {
-            generateUgoiraGif(artwork, downloadDir, baseFileName, targetDir);
+        // 临时文件名带唯一后缀，避免同一作品并发下载时互相截断、误删对方的临时文件
+        File tempFile = new File(targetFile.getPath() + "." + UUID.randomUUID() + TEMP_SUFFIX);
+        boolean isDownloaded;
+        try (FileOutputStream outputStream = new FileOutputStream(tempFile)) {
+            isDownloaded = download(inputStream, outputStream);
+        } catch (IOException e) {
+            log.error("无法创建下载临时文件, errorMessage=[{}]", e.getMessage(), e);
+            isDownloaded = false;
         }
-        return true;
+        if (!isDownloaded) {
+            deleteTempFile(tempFile);
+            return false;
+        }
+        if (tempFile.length() <= 0) {
+            log.error("下载内容为空，放弃替换目标文件, target={}", targetFile.getPath());
+            deleteTempFile(tempFile);
+            return false;
+        }
+        try {
+            Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (IOException e) {
+            log.error("替换目标文件失败, target={}, errorMessage=[{}]", targetFile.getPath(), e.getMessage(), e);
+            deleteTempFile(tempFile);
+            return false;
+        }
+    }
+
+    /**
+     * 清理下载失败的临时文件
+     *
+     * @param tempFile 临时文件
+     */
+    private static void deleteTempFile(File tempFile) {
+        if (tempFile.exists() && !tempFile.delete()) {
+            log.error("清理下载临时文件失败: {}", tempFile.getPath());
+        }
     }
 
     /**
@@ -195,18 +316,18 @@ public class ArtworkUtils {
      * zip 内只有帧图片，帧显示时长来自 Artwork 中的帧列表
      *
      * @param artwork      动图信息，需包含帧列表
-     * @param downloadDir  下载目录
+     * @param zipFile      已下载的动图 zip 文件，由调用方传入避免重复解析路径
+     * @param downloadDir  画师目录，gif 输出到该目录
      * @param baseFileName 不含扩展名的文件名
-     * @param targetDir    temp/artist 目录，gif 需要与 zip 一样复制一份过去；为 null 时只生成不复制
+     * @param targetDir    temp/user 目录，gif 需要复制一份过去；为 null 时只生成不复制
      */
-    private static void generateUgoiraGif(Artwork artwork, String downloadDir, String baseFileName, String targetDir) {
+    private static void generateUgoiraGif(Artwork artwork, File zipFile, String downloadDir, String baseFileName, String targetDir) {
         List<UgoiraFrameDto> frameList = artwork.getUgoiraFrameDtoList();
         if (frameList == null || frameList.isEmpty()) {
             log.error("动图帧信息为空，跳过gif生成, sourceArtworkId={}", artwork.getSourceArtworkId());
             return;
         }
 
-        File zipFile = new File(downloadDir, baseFileName + "." + ZIP_SUFFIX);
         File gifFile = new File(downloadDir, baseFileName + "." + GIF_SUFFIX);
         boolean isGenerated = UgoiraGifConverter.convertZipToGif(zipFile, frameList, gifFile);
         if (!isGenerated) {
@@ -215,8 +336,13 @@ public class ArtworkUtils {
             return;
         }
 
-        // 与图片一致地复制一份到 temp/artist 目录，保证更新记录中也能看到动图
+        // 与图片一致地复制一份到 temp/user 目录，保证更新记录中也能看到动图
+        // zip 不再复制到 temp/user，这里需要自行确保目标目录存在
         if (targetDir != null) {
+            if (createDir(targetDir) == null) {
+                log.error("创建temp/user目录失败，跳过gif复制, targetDir={}", targetDir);
+                return;
+            }
             copyFile(gifFile.getPath(), new File(targetDir, baseFileName + "." + GIF_SUFFIX).getPath());
         }
         log.info("动图gif生成完成, sourceArtworkId={}, gif={}", artwork.getSourceArtworkId(), gifFile.getPath());
